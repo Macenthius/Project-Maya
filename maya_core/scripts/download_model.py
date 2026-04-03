@@ -1,0 +1,154 @@
+"""
+download_model.py — One-shot setup script to download all required models.
+
+Downloads:
+  1. Qwen 2.5 7B Instruct (Q4_K_M GGUF) — LLM backbone
+  2. Kokoro v1.0 ONNX model files         — TTS engine (manual download links)
+  3. faster-whisper 'small' model         — auto-downloaded by library on first use
+
+Run once before starting Maya:
+  python maya_core/scripts/download_model.py
+
+VRAM budget after all models loaded (sequential):
+  STT:  ~500 MB (GPU, int8_float16)
+  LLM:  ~4.5 GB (GPU, Q4_K_M all layers)
+  TTS:  ~300 MB (CPU RAM, 0 VRAM)
+  TOTAL GPU PEAK: ~4.5 GB (well within RTX 4050 6GB)
+"""
+
+import argparse
+import os
+import sys
+import urllib.request
+from pathlib import Path
+
+# ---------------------------------------------------------------------------
+# Paths — must match config.py defaults
+# ---------------------------------------------------------------------------
+BASE_DIR = Path(__file__).parent.parent.parent  # Project root
+MODELS_DIR = BASE_DIR / "models"
+
+# Qwen 2.5 7B Q4_K_M — ~4.5 GB download
+QWEN_GGUF_URL = (
+    "https://huggingface.co/bartowski/Qwen2.5-7B-Instruct-GGUF/resolve/main/"
+    "Qwen2.5-7B-Instruct-Q4_K_M.gguf"
+)
+QWEN_GGUF_FILENAME = "qwen2.5-7b-instruct-q4_k_m.gguf"
+
+# Kokoro v1.0 ONNX — ~300 MB total
+KOKORO_MODEL_URL = (
+    "https://github.com/thewh1teagle/kokoro-onnx/releases/download/"
+    "model-files-v1.0/kokoro-v1.0.onnx"
+)
+KOKORO_VOICES_URL = (
+    "https://github.com/thewh1teagle/kokoro-onnx/releases/download/"
+    "model-files-v1.0/voices-v1.0.bin"
+)
+KOKORO_MODEL_FILENAME = "kokoro-v1.0.onnx"
+KOKORO_VOICES_FILENAME = "voices-v1.0.bin"
+
+
+def _progress_hook(block_num: int, block_size: int, total_size: int) -> None:
+    """Simple progress hook for urllib.request.urlretrieve."""
+    downloaded = block_num * block_size
+    if total_size > 0:
+        pct = min(downloaded / total_size * 100, 100)
+        mb_done = downloaded / 1_048_576
+        mb_total = total_size / 1_048_576
+        print(f"\r  {pct:.1f}% — {mb_done:.1f} / {mb_total:.1f} MB", end="", flush=True)
+    else:
+        mb_done = downloaded / 1_048_576
+        print(f"\r  {mb_done:.1f} MB downloaded...", end="", flush=True)
+
+
+def _download(url: str, dest: Path, label: str) -> None:
+    """Download a file with a progress bar."""
+    if dest.exists():
+        size_mb = dest.stat().st_size / 1_048_576
+        print(f"  ✓ {label} already exists ({size_mb:.0f} MB). Skipping.")
+        return
+
+    print(f"\n  ↓ Downloading {label}...")
+    print(f"    URL: {url}")
+    print(f"    → {dest}")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+
+    try:
+        urllib.request.urlretrieve(url, str(dest), reporthook=_progress_hook)
+        print()  # Newline after progress bar
+        size_mb = dest.stat().st_size / 1_048_576
+        print(f"  ✓ {label} downloaded ({size_mb:.0f} MB).")
+    except Exception as exc:
+        print(f"\n  ✗ Failed to download {label}: {exc}")
+        if dest.exists():
+            dest.unlink()  # Remove partial download
+        raise
+
+
+def _check_espeak() -> None:
+    """Warn if eSpeak-NG is not installed (required by kokoro-onnx on some builds)."""
+    import shutil
+    if shutil.which("espeak-ng") or shutil.which("espeak"):
+        print("  ✓ eSpeak-NG found in PATH.")
+    else:
+        print(
+            "  ⚠ eSpeak-NG not found. Kokoro TTS may fail for some text inputs.\n"
+            "    Install from: https://github.com/espeak-ng/espeak-ng/releases\n"
+            "    On Windows: download the .msi installer."
+        )
+
+
+def _warmup_faster_whisper(model_size: str = "small") -> None:
+    """Trigger faster-whisper's auto-download by instantiating the model briefly."""
+    try:
+        print(f"\n  Warming up faster-whisper '{model_size}' (auto-downloads if needed)...")
+        from faster_whisper import WhisperModel  # noqa: PLC0415
+        model = WhisperModel(model_size, device="cpu", compute_type="int8")
+        del model
+        print(f"  ✓ faster-whisper '{model_size}' ready.")
+    except ImportError:
+        print("  ✗ faster-whisper not installed. Run: pip install faster-whisper")
+    except Exception as exc:
+        print(f"  ⚠ faster-whisper warm-up failed (non-fatal): {exc}")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Download Maya model files")
+    parser.add_argument("--skip-llm", action="store_true", help="Skip Qwen GGUF download (large)")
+    parser.add_argument("--skip-tts", action="store_true", help="Skip Kokoro ONNX download")
+    parser.add_argument("--skip-stt", action="store_true", help="Skip faster-whisper warmup")
+    args = parser.parse_args()
+
+    print("=" * 60)
+    print("Maya Model Setup")
+    print(f"Models directory: {MODELS_DIR}")
+    print("=" * 60)
+
+    if not args.skip_llm:
+        print("\n[1/3] Qwen 2.5 7B Instruct (Q4_K_M GGUF) — ~4.5 GB VRAM when loaded")
+        _download(QWEN_GGUF_URL, MODELS_DIR / QWEN_GGUF_FILENAME, "Qwen 2.5 7B Q4_K_M")
+    else:
+        print("\n[1/3] Skipping LLM download (--skip-llm).")
+
+    if not args.skip_tts:
+        print("\n[2/3] Kokoro v1.0 ONNX — ~300 MB RAM, 0 VRAM (CPU)")
+        _download(KOKORO_MODEL_URL, MODELS_DIR / KOKORO_MODEL_FILENAME, "Kokoro ONNX model")
+        _download(KOKORO_VOICES_URL, MODELS_DIR / KOKORO_VOICES_FILENAME, "Kokoro voices")
+        _check_espeak()
+    else:
+        print("\n[2/3] Skipping TTS download (--skip-tts).")
+
+    if not args.skip_stt:
+        print("\n[3/3] faster-whisper 'small' — ~500 MB VRAM (GPU)")
+        _warmup_faster_whisper("small")
+    else:
+        print("\n[3/3] Skipping STT warmup (--skip-stt).")
+
+    print("\n" + "=" * 60)
+    print("Setup complete. Start Maya with:")
+    print("  python maya_core/src/main.py")
+    print("=" * 60)
+
+
+if __name__ == "__main__":
+    main()

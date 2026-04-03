@@ -1,0 +1,29 @@
+[package]
+name = "maya_audio"
+version = "0.2.0"
+edition = "2021"
+
+[lib]
+name = "maya_audio"
+crate-type = ["cdylib"]
+
+[dependencies]
+# cpal — cross-platform audio I/O (output stream only; input removed in Phase 4A)
+cpal = "0.15.3"
+
+# ringbuf — lock-free SPSC ring buffer between Python write() and cpal callback
+ringbuf = "0.3.3"
+
+# pyo3 — Python/Rust bindings with stable ABI for Python 3.9+
+pyo3 = { version = "0.23", features = ["extension-module", "abi3-py39"] }
+
+# numpy — zero-copy PyArray access from Python; avoids .tolist() overhead
+numpy = "0.23"
+
+# rubato — high-quality async sample rate conversion (24kHz → 48kHz)
+# Used to resample Kokoro TTS output (24kHz) to cpal device rate (usually 48kHz)
+# SincFixedIn algorithm: highest quality sinc interpolation with fixed input frames
+rubato = "0.14"
+
+[features]
+default = []

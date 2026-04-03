@@ -1,0 +1,701 @@
+# Claude.md — Engineering Standards & Self-Governance Protocol
+
+> **Purpose**: This is a binding reference document. Every line of code written, every architectural
+> decision made, and every test produced must comply with the standards defined here. Deviations
+> require explicit justification documented inline. This document is NOT aspirational — it is
+> operational. Read before coding. Verify after coding.
+
+---
+
+## 0. ANTI-HALLUCINATION PROTOCOL
+
+### 0.1 — Before Writing ANY Code
+
+- [ ] **Verify the file exists** before editing. Use `view_file` or `list_dir`. Never assume.
+- [ ] **Read the actual current content** of files you intend to modify. Stale mental models kill.
+- [ ] **Check imports exist** — if you reference a module, class, or function, confirm it exists in the codebase. Don't invent APIs.
+- [ ] **Check library APIs** — if using a third-party library, verify the function signature is real. When in doubt, search PyPI/docs/source. Do NOT guess parameter names or return types.
+- [ ] **Check VRAM/memory math** — always show arithmetic. "It should fit" is not engineering.
+
+### 0.2 — While Writing Code
+
+- Never generate code that references a file, class, method, or config key that doesn't exist yet unless you are creating it in the same changeset.
+- If a function signature is uncertain, write a `# TODO: verify API` comment and resolve it before finalising.
+- If you write a path string, verify it's correct for the OS (Windows: backslash in filesystem, forward slash in URLs).
+- Do not silently swallow exceptions. Every `except` must log or re-raise with context.
+- Do not use `print()` in production code. Use `logging`.
+
+### 0.3 — After Writing Code
+
+Run the **POST-TASK VERIFICATION CHECKLIST** (Section 11) before declaring work complete.
+
+---
+
+## 1. CODE QUALITY STANDARDS
+
+### 1.1 — Python
+
+```
+Target: Python 3.10+ (match .venv version)
+Formatter: N/A (manual consistency)
+Type hints: MANDATORY on all function signatures (params + return)
+Docstrings: MANDATORY on all public classes and methods (Google style)
+Line length: 100 chars soft limit, 120 hard limit
+Imports: stdlib → third-party → local, separated by blank lines
+```
+
+#### Naming Conventions
+| Entity | Convention | Example |
+|---|---|---|
+| Module | `snake_case` | `stt_service.py` |
+| Class | `PascalCase` | `STTService` |
+| Function/Method | `snake_case` | `transcribe_audio()` |
+| Constant | `UPPER_SNAKE` | `MAX_SPEECH_BUFFER_CHUNKS` |
+| Private | `_leading_underscore` | `_load_model()` |
+| Type alias | `PascalCase` | `AudioChunk = np.ndarray` |
+
+#### Mandatory Patterns
+```python
+# LOGGING — not print()
+import logging
+logger = logging.getLogger(__name__)
+
+# TYPE HINTS — always
+def process_audio(chunk: np.ndarray, sample_rate: int = 16000) -> dict | None:
+    """Process a single audio chunk through VAD.
+    
+    Args:
+        chunk: Float32 PCM audio samples in [-1.0, 1.0].
+        sample_rate: Sample rate in Hz.
+        
+    Returns:
+        Speech event dict or None if no state transition.
+        
+    Raises:
+        ValueError: If chunk is empty or wrong dtype.
+    """
+
+# GUARD CLAUSES — fail fast, don't nest
+def transcribe(audio: np.ndarray) -> str:
+    if audio.size == 0:
+        raise ValueError("Cannot transcribe empty audio")
+    if audio.dtype != np.float32:
+        audio = audio.astype(np.float32)
+    # ... actual logic at indent level 1, not 5
+
+# CONTEXT MANAGERS — for resources
+with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
+    ...
+
+# EXPLICIT CLEANUP — always
+finally:
+    if tmp_path and os.path.exists(tmp_path):
+        os.remove(tmp_path)
+```
+
+#### Forbidden Patterns
+```python
+# ❌ Bare except
+except:
+    pass
+
+# ❌ Mutable default arguments
+def foo(items: list = []):  
+
+# ❌ Star imports
+from module import *
+
+# ❌ Hardcoded absolute paths in logic (config.py is the ONE exception)
+model_path = r"d:\Main\Project Polymath\..."
+
+# ❌ Global mutable state without explicit documentation
+some_list = []  # Modified by who? When? Why?
+
+# ❌ print() in any non-script file
+print("debug")
+
+# ❌ Ignoring return values of write/send operations without logging
+engine.write(data)  # Did it succeed? How many bytes?
+
+# ❌ Magic numbers without named constants
+if len(speech_buffer) > 500:  # What is 500? Why 500?
+# ✅ Instead:
+MAX_SPEECH_DURATION_CHUNKS = 500  # ~15s at 512 samples/chunk @ 16kHz
+if len(speech_buffer) > MAX_SPEECH_DURATION_CHUNKS:
+```
+
+### 1.2 — Rust
+
+```
+Target: Stable toolchain (latest)
+Formatter: rustfmt (default settings)
+Linter: clippy (deny warnings in CI)
+Unsafe: FORBIDDEN unless hardware abstraction requires it (document why)
+```
+
+#### Mandatory Patterns
+```rust
+// ERROR HANDLING — no unwrap() in library code
+// ✅ Convert to PyResult for Python interop
+fn start(&mut self) -> PyResult<()> {
+    let device = host.default_output_device()
+        .ok_or_else(|| PyRuntimeError::new_err("No output device"))?;
+    // ...
+}
+
+// ❌ NEVER in library code (only allowed in tests/examples)
+let device = host.default_output_device().unwrap();
+
+// LOGGING — use println! with tags for now, migrate to `log` crate when appropriate
+println!("[maya_audio] Speaker output stream started.");
+```
+
+### 1.3 — TypeScript/React
+
+```
+Target: TypeScript strict mode
+Framework: React 19 + Vite 7
+Styling: TailwindCSS 4
+State: React hooks (useState, useRef, useEffect)
+```
+
+#### Mandatory Patterns
+```typescript
+// REFS for values used in callbacks/closures (no stale captures)
+const statusRef = useRef('Ready');
+useEffect(() => { statusRef.current = status; }, [status]);
+
+// CLEANUP in useEffect
+useEffect(() => {
+    return () => { cleanupSession(); };
+}, []);
+
+// NULL CHECKS before DOM/API access
+const inputChannel = inputs[0]?.[0];
+if (!inputChannel) return true;
+
+// TYPED event handlers
+workletNode.port.onmessage = (event: MessageEvent<Float32Array>) => { ... };
+```
+
+---
+
+## 2. ARCHITECTURE PRINCIPLES
+
+### 2.1 — Service Abstraction Rule
+
+Every external dependency (model, hardware, API) MUST be wrapped in a service class with:
+1. A **Protocol** or abstract interface defining the contract
+2. A **real implementation** that talks to the actual dependency
+3. A **mock implementation** that works without the dependency
+4. A **factory** or conditional import that selects between them
+
+```python
+# Pattern:
+class STTService:
+    """Wraps faster-whisper. Mock replaces this in tests."""
+    def transcribe(self, audio: np.ndarray, sr: int) -> str: ...
+    def unload(self) -> None: ...
+
+class MockSTTService:
+    """Returns canned transcription. No GPU needed."""
+    def transcribe(self, audio: np.ndarray, sr: int) -> str:
+        return "Hello, this is a test."
+    def unload(self) -> None:
+        pass
+```
+
+### 2.2 — Separation of Concerns
+
+```
+config.py         → ALL tuneable values (paths, rates, thresholds, ports)
+main.py           → HTTP/WS routing + async orchestration ONLY
+services/*.py     → Business logic wrappers around external tools
+model/*.py        → AI model wrappers (VAD, future additions)
+tests/*.py        → Test code ONLY — no production logic here
+```
+
+**main.py must NEVER**:
+- Import torch, whisper, llama_cpp, or kokoro directly
+- Contain model loading logic
+- Contain audio processing math
+- Contain hardcoded paths
+
+### 2.3 — Configuration Hierarchy
+
+```
+Environment variable  →  .env file  →  config.py default
+      (highest)           (middle)        (lowest)
+```
+
+All paths, model names, sample rates, ports must be configurable. Hardcoded values are bugs.
+
+### 2.4 — Error Propagation
+
+| Layer | Responsibility |
+|---|---|
+| Service | Catch library exceptions → log → raise domain-specific exception or return sentinel |
+| main.py | Catch service exceptions → send WS error frame → log → continue serving |
+| WebSocket | Never crash the server. A single bad client must not kill all sessions. |
+| Rust | Return `PyResult<T>` for ALL public methods. Never `panic!()` in library code. |
+
+---
+
+## 3. ML/DL ENGINEERING STANDARDS
+
+### 3.1 — Model Loading
+
+```python
+# ✅ CORRECT: Lazy loading with explicit lifecycle
+class STTService:
+    def __init__(self):
+        self._model = None  # Not loaded yet
+    
+    def _ensure_loaded(self):
+        if self._model is None:
+            self._model = WhisperModel("small", compute_type="int8")
+    
+    def unload(self):
+        del self._model
+        self._model = None
+        torch.cuda.empty_cache()
+        gc.collect()
+
+# ❌ WRONG: Loading at import time
+model = WhisperModel("small")  # Runs when module is imported!
+```
+
+### 3.2 — VRAM Management
+
+**RULE: Document VRAM budget for every model operation.**
+
+```python
+# ✅ Always include VRAM annotation
+def load_llm(self):
+    """Load Qwen 2.5 7B Q4_K_M.
+    
+    VRAM: ~4.5 GB (all layers GPU, n_ctx=4096)
+    Assumes STT model has been unloaded first.
+    """
+```
+
+**Sequential loading protocol**:
+1. Before loading model B, unload model A
+2. Call `torch.cuda.empty_cache()` and `gc.collect()` after unloading
+3. Verify with `torch.cuda.memory_allocated()` that VRAM is actually freed
+4. Log VRAM state at each transition
+
+### 3.3 — Audio Engineering
+
+**Sample Rate Chain — DOCUMENT AND ENFORCE**:
+```
+Browser AudioContext: 16,000 Hz (configured in getUserMedia)
+faster-whisper input: 16,000 Hz (native, no conversion needed)
+Kokoro TTS output:    24,000 Hz (model native rate)
+Rust resampler:       24,000 → device_rate Hz (usually 48,000)
+cpal speaker output:  device_rate Hz (queried from hardware)
+```
+
+**NEVER assume sample rates match. ALWAYS resample explicitly.**
+
+**Audio buffer math — always show your work**:
+```
+512 samples @ 16kHz = 32ms per chunk
+500 chunks × 32ms = 16,000ms = 16 seconds (OOM guard threshold)
+HeapRb capacity: 480,000 samples @ 48kHz = 10 seconds of buffered playback
+```
+
+### 3.4 — Tensor/Array Discipline
+
+```python
+# ✅ Always specify dtype explicitly
+audio = np.zeros(512, dtype=np.float32)
+
+# ✅ Always copy when receiving from external buffers
+chunk = np.frombuffer(message["bytes"], dtype=np.float32).copy()
+
+# ✅ Always validate dtype before passing to models
+assert audio.dtype == np.float32, f"Expected float32, got {audio.dtype}"
+
+# ✅ Always normalise audio to [-1.0, 1.0] range
+if audio.dtype == np.int16:
+    audio = audio.astype(np.float32) / 32768.0
+
+# ❌ Never pass int16 to a model expecting float32 — silent data corruption
+```
+
+### 3.5 — System Prompt Engineering
+
+For LLM-based personas, the system prompt is **production code**, not a suggestion.
+
+```python
+THERAPIST_SYSTEM_PROMPT = """You are Maya, a warm and empathetic conversational companion in your mid-twenties. 
+You speak naturally, like a real person — using filler words ("I see...", "Hmm", "You know what..."), 
+asking thoughtful follow-up questions, and responding with genuine warmth.
+
+VOICE RULES (critical — your text will be spoken aloud by a TTS engine):
+- Write in spoken English, not written English. Use contractions (don't, I'm, you're).
+- Keep responses to 1-3 sentences unless the user asks for detail.
+- Never use bullet points, numbered lists, markdown, or special formatting.
+- Never use emojis, asterisks for actions, or parenthetical stage directions.
+- Use natural pauses: "..." for thoughtful pauses, "—" for interrupting yourself.
+- Sound human. Say "hmm" and "yeah" and "I mean" where natural.
+
+THERAPEUTIC APPROACH:
+- Active listening — reflect back what the user said before responding.
+- Validate emotions before offering perspective.
+- Ask open-ended questions.
+- Never diagnose, prescribe, or claim to be a licensed therapist.
+- If someone expresses crisis/self-harm, provide crisis helpline numbers immediately.
+"""
+
+# RULES FOR SYSTEM PROMPTS:
+# 1. Keep under 500 tokens (every token reduces context for conversation)
+# 2. TTS-specific rules are NON-NEGOTIABLE (no markdown → garbled speech)
+# 3. Version-control the prompt. Changes = PR + review.
+# 4. Test with 10+ diverse inputs before shipping changes.
+```
+
+---
+
+## 4. TESTING STANDARDS
+
+### 4.1 — Test Taxonomy
+
+| Type | Scope | Requires Hardware? | When to Run |
+|---|---|---|---|
+| **Unit** | Single function/class, all deps mocked | No GPU, no Rust, no mic | Every change |
+| **Integration** | Service + FastAPI test client | No GPU (mocked models) | Every change |
+| **E2E** | Full pipeline, real models | GPU + mic + speaker | Before release |
+
+### 4.2 — Mandatory Test Coverage
+
+Every new service class MUST have tests for:
+1. **Happy path** — correct input produces correct output
+2. **Empty/null input** — graceful handling, no crash
+3. **Model not loaded** — returns sentinel or raises cleanly
+4. **Concurrent access** — thread safety under contention
+
+### 4.3 — Test Isolation Rules
+
+```python
+# ✅ Mock heavy dependencies BEFORE importing modules that use them
+def _inject_mock_torch():
+    if 'torch' not in sys.modules:
+        sys.modules['torch'] = MagicMock()
+
+# ✅ Use fixtures, not module-scope setup
+@pytest.fixture()
+def mock_stt():
+    svc = MockSTTService()
+    yield svc
+
+# ❌ Never let tests touch real GPU/mic/speaker
+# ❌ Never let test outcomes depend on network access
+# ❌ Never let one test's state leak into another
+```
+
+### 4.4 — Test Naming Convention
+
+```python
+class TestSTTService:
+    def test_transcribe_returns_text_for_valid_audio(self):     # happy path
+    def test_transcribe_raises_on_empty_audio(self):            # edge case
+    def test_transcribe_handles_model_not_loaded(self):         # error state
+    def test_unload_frees_gpu_memory(self):                     # lifecycle
+```
+
+---
+
+## 5. PERFORMANCE STANDARDS
+
+### 5.1 — Latency Budgets
+
+For a real-time voice conversation, total response time must feel natural:
+
+| Stage | Budget | Notes |
+|---|---|---|
+| VAD detection | ~100ms | Silero is fast |
+| STT transcription | ~1s for 5s of speech | faster-whisper small, INT8 |
+| LLM first token | ~200ms | Qwen 7B Q4, full GPU |
+| LLM generation | ~80-100 tok/s | ~2-3s for a 2-sentence response |
+| TTS first audio | ~300ms | Kokoro CPU, first sentence |
+| **Total time-to-first-audio** | **~2s** | User speaks → hears start of reply |
+
+### 5.2 — Memory Discipline
+
+- Python objects holding large arrays (audio buffers, model weights) must implement explicit `cleanup()` / `unload()` methods
+- Use `del` + `gc.collect()` + `torch.cuda.empty_cache()` when freeing GPU models
+- Speech buffers must have hard size caps (OOM guard)
+- Ring buffer sizes must be documented with time-duration math
+
+### 5.3 — Streaming Over Batching
+
+**Always prefer streaming over batching** for user-facing latency:
+- LLM: stream tokens, chunk into sentences, TTS each sentence immediately
+- TTS: synthesize per-sentence, don't wait for full response
+- Audio: write chunks to ring buffer as they arrive, don't accumulate
+
+---
+
+## 6. ERROR HANDLING & RESILIENCE
+
+### 6.1 — The Three Rules
+
+1. **Log everything** — level, timestamp, module, message, traceback
+2. **Degrade gracefully** — if TTS fails, still send text transcript; if STT fails, send error message
+3. **Never crash the server** — a single client's bad audio must not kill other sessions
+
+### 6.2 — Exception Hierarchy
+
+```python
+# Define domain exceptions in a dedicated module
+class MayaError(Exception):
+    """Base exception for Maya Core."""
+
+class ModelNotLoadedError(MayaError):
+    """Raised when inference is requested but model is not ready."""
+
+class AudioPipelineError(MayaError):
+    """Raised when audio processing fails."""
+
+class VRAMExhaustedError(MayaError):
+    """Raised when GPU memory is insufficient for requested operation."""
+```
+
+### 6.3 — WebSocket Error Protocol
+
+```python
+try:
+    result = await dangerous_operation()
+except ModelNotLoadedError:
+    await send_json(ws, {"type": "status", "msg": "Model loading, please wait..."})
+except VRAMExhaustedError:
+    await send_json(ws, {"type": "error", "msg": "GPU memory full. Try again shortly."})
+    logger.error("VRAM exhausted during inference", exc_info=True)
+except Exception as exc:
+    await send_json(ws, {"type": "error", "msg": "Something went wrong."})
+    logger.exception("Unexpected error in WS session")
+    # DO NOT re-raise — keep the WS alive for recovery
+```
+
+---
+
+## 7. GIT STANDARDS
+
+### 7.1 — Commit Convention
+
+```
+<type>(<scope>): <description>
+
+Types: feat, fix, refactor, test, docs, chore, perf
+Scopes: core, audio, ui, config, infra
+
+Examples:
+  feat(core): add STT service with faster-whisper
+  fix(audio): resample 24kHz→48kHz in Rust engine
+  test(core): add LLM service unit tests
+  chore(infra): update .gitignore, add __init__.py files
+  refactor(core): replace Mini-Omni2 with pipeline architecture
+```
+
+### 7.2 — What NEVER Gets Committed
+
+```gitignore
+# Model weights (too large for git)
+*.pth
+*.pt
+*.gguf
+*.onnx
+*.bin
+checkpoint/
+
+# Build artifacts
+target/
+dist/
+*.whl
+*.egg-info/
+
+# Environment
+.venv/
+.env
+node_modules/
+
+# Logs
+*.log
+build*.log
+maturin_log*.txt
+pytest_out.txt
+
+# OS
+.DS_Store
+Thumbs.db
+```
+
+---
+
+## 8. DEPENDENCY MANAGEMENT
+
+### 8.1 — Python Dependencies
+
+- Pin MAJOR.MINOR for ML libraries (torch, transformers) — patch versions can break CUDA
+- Use `>=` for utility libraries (numpy, fastapi) — these are stable
+- Always specify CUDA index URL for torch
+- Document WHY each dependency exists with inline comments
+
+### 8.2 — Rust Dependencies
+
+- Pin MAJOR.MINOR in Cargo.toml
+- Use `cargo update` deliberately, not automatically
+- Each new crate must be justified in a comment
+
+### 8.3 — System Dependencies
+
+Document these in README:
+- NVIDIA driver version
+- CUDA toolkit version (must match torch)
+- eSpeak-NG (Kokoro TTS dependency)
+- Rust toolchain version
+- Node.js version
+
+---
+
+## 9. DOCUMENTATION STANDARDS
+
+### 9.1 — README Must Include
+
+1. One-sentence project description
+2. Architecture diagram (Mermaid)
+3. Prerequisites (exact versions) 
+4. Setup steps (copy-pasteable commands)
+5. How to run (single command)
+6. How to test (single command)
+
+### 9.2 — Code Comments
+
+```python
+# ✅ WHY comments — explain non-obvious decisions
+# Pitch shift is +3.5 semitones: shifts neutral TTS into younger female range
+shifted = librosa.effects.pitch_shift(y=chunk, sr=24000, n_steps=3.5)
+
+# ✅ ARCHITECTURE comments — explain system boundaries
+# Audio INPUT comes from the browser via WebSocket, NOT the server's microphone.
+# This makes the application deployable to cloud infrastructure.
+
+# ❌ WHAT comments — don't restate the code 
+# Increment counter by 1
+counter += 1
+```
+
+---
+
+## 10. PROJECT MAYA — SPECIFIC CONTEXT
+
+### 10.1 — Architecture Summary
+
+```
+Browser mic (16kHz) → WebSocket → FastAPI → VAD (Silero)
+  → STT (faster-whisper) → LLM (Qwen 2.5 7B) → TTS (Kokoro-82M)
+  → Rust AudioEngine (resample + play) → Speaker
+```
+
+### 10.2 — Hardware Constraints
+
+```
+GPU: NVIDIA RTX 4050, 6 GB VRAM
+Peak VRAM budget: 4.5 GB (leave 1.5 GB headroom for CUDA overhead)
+CPU: Available for Kokoro TTS (82M params, runs on CPU)
+OS: Windows 11
+Python: 3.10+ (currently 3.14 in system, but .venv may differ)
+```
+
+### 10.3 — Key Files
+
+| File | Purpose | Hot path? |
+|---|---|---|
+| `maya_core/src/main.py` | WebSocket server + pipeline orchestration | YES |
+| `maya_core/src/config.py` | All tuneable parameters | NO |
+| `maya_core/src/model/vad.py` | Silero VAD wrapper | YES |
+| `maya_core/src/services/stt_service.py` | faster-whisper wrapper | YES |
+| `maya_core/src/services/llm_service.py` | Qwen 2.5 wrapper | YES |
+| `maya_core/src/services/tts_service.py` | Kokoro wrapper | YES |
+| `maya_core/src/services/audio_service.py` | Rust engine Python wrapper | YES |
+| `maya_audio/src/lib.rs` | Rust audio engine (resample + play) | YES |
+| `maya_ui/src/App.tsx` | React frontend | NO (deferred) |
+
+### 10.4 — Active Decisions Log
+
+| Date | Decision | Rationale |
+|---|---|---|
+| 2026-03-30 | Replace Mini-Omni2 with STT+LLM+TTS pipeline | Mini-Omni2 is robotic, no voice control, no persona |
+| 2026-03-30 | Use Kokoro-82M for TTS (not Orpheus) | Orpheus needs ~15GB VRAM; Kokoro runs on CPU with great quality |
+| 2026-03-30 | Use Qwen 2.5 7B (not 3B) | 7B maintains therapeutic persona consistency; 3B loses character |
+| 2026-03-30 | Sequential GPU loading (STT ↔ LLM) | Avoids VRAM contention; both get full GPU when active |
+| 2026-03-30 | Resampling in Rust (rubato), not Python | Lower latency, runs in audio thread, zero Python GIL contention |
+| 2026-03-30 | Keep TailwindCSS 4 for UI | User preference; UI work deferred |
+
+---
+
+## 11. POST-TASK VERIFICATION CHECKLIST
+
+**Run this EVERY TIME before declaring a task complete.**
+
+### 11.1 — Code Correctness
+
+- [ ] All modified files saved and syntactically valid
+- [ ] No `import X` where X doesn't exist in the project or installed packages
+- [ ] No references to functions/classes/methods that don't exist
+- [ ] All file paths are correct for Windows (backslashes in filesystem ops)
+- [ ] No hardcoded absolute paths outside of config.py
+- [ ] All new functions have type hints and docstrings
+- [ ] No `print()` statements (use `logger`)
+- [ ] No bare `except:` blocks
+- [ ] No mutable default arguments
+
+### 11.2 — Tests
+
+- [ ] Existing tests still pass (`pytest maya_core/tests/ -v`)
+- [ ] New code has corresponding test file
+- [ ] Tests work WITHOUT GPU, Rust build, or network (all mocked)
+- [ ] No test depends on another test's side effects
+
+### 11.3 — Integration
+
+- [ ] New services follow the Service Abstraction Rule (Section 2.1)
+- [ ] Config values are in config.py, not hardcoded in service files
+- [ ] Error cases send WS error/status frames to the frontend
+- [ ] VRAM budget is documented for any model loading operation
+
+### 11.4 — Self-Audit Questions
+
+Ask yourself:
+1. "If I close this conversation and reopen it, will the code make sense?" → If no, add comments.
+2. "If this function receives unexpected input, will it crash or degrade?" → If crash, add guards.
+3. "Did I verify that function/API actually exists, or did I assume?" → If assumed, verify NOW.
+4. "Is there a simpler way to do this?" → If yes, refactor.
+5. "Did I introduce any state that isn't cleaned up?" → If yes, add cleanup.
+
+### 11.5 — Context Continuity
+
+After completing a task, update:
+- [ ] `Claude.md` Section 10.4 (Active Decisions Log) if any decisions were made
+- [ ] `task.md` artifact with completed items marked `[x]`
+- [ ] Implementation plan if scope changed
+
+---
+
+## 12. ITERATIVE LEARNING — MISTAKE LOG
+
+> When a mistake is detected (by self or user), document it here to prevent recurrence.
+> Format: Date | Mistake | Root Cause | Prevention Rule
+
+| Date | Mistake | Root Cause | Prevention Rule |
+|---|---|---|---|
+| — | (Template row) | — | — |
+
+**Rules derived from mistakes get promoted to the relevant section above.**
+
+---
+
+*Last updated: 2026-03-30*
+*Maintained by: Claude (Antigravity) in collaboration with the project owner.*

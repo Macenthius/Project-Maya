@@ -1,0 +1,39 @@
+# ── PyTorch (CUDA 12.1) — for Silero VAD ────────────────────────────────────
+# Pin MAJOR.MINOR: patch versions can break CUDA bindings
+--extra-index-url https://download.pytorch.org/whl/cu121
+torch>=2.4.0
+torchaudio>=2.4.0
+
+# ── Speech-to-Text — faster-whisper (CTranslate2 backend) ───────────────────
+# ~500 MB VRAM (small model, int8_float16). Auto-downloads model weights.
+faster-whisper>=1.0.0
+
+# ── Language Model — llama-cpp-python (Qwen 2.5 7B Q4_K_M GGUF) ─────────────
+# ~4.5 GB VRAM (all layers GPU, n_ctx=4096).
+# Install with CUDA support: CMAKE_ARGS="-DGGML_CUDA=on" pip install llama-cpp-python
+# Or use pre-built wheel: pip install llama-cpp-python --extra-index-url https://abetlen.github.io/llama-cpp-python/whl/cu121
+llama-cpp-python>=0.2.90
+
+# ── Text-to-Speech — Kokoro ONNX (CPU, 0 VRAM) ──────────────────────────────
+# Model files must be downloaded separately via download_model.py
+kokoro-onnx>=0.4.0
+
+# ── Audio I/O ────────────────────────────────────────────────────────────────
+soundfile>=0.12.1        # WAV read/write (STT temp files)
+
+# ── FastAPI backend ──────────────────────────────────────────────────────────
+fastapi>=0.109.0
+uvicorn[standard]>=0.27.0
+websockets>=12.0
+
+# ── Utilities ────────────────────────────────────────────────────────────────
+numpy>=1.26.0
+pydantic>=2.0.0
+python-multipart
+requests                 # Model download in download_model.py
+huggingface_hub          # faster-whisper model auto-download
+
+# ── Testing ──────────────────────────────────────────────────────────────────
+pytest>=8.0.0
+pytest-asyncio>=0.23.0
+httpx>=0.27.0            # FastAPI TestClient backend

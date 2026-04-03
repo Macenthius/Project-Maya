@@ -1,0 +1,84 @@
+# .gitignore — Project Maya
+
+# ============================================================
+# MODEL WEIGHTS — never commit (too large, use download_model.py)
+# ============================================================
+models/
+*.gguf
+*.pth
+*.pt
+*.bin
+*.onnx
+checkpoint/
+*.safetensors
+*.npy
+*.npz
+
+# ============================================================
+# BUILD ARTIFACTS
+# ============================================================
+# Rust
+target/
+*.rlib
+*.pdb
+
+# Python / maturin
+dist/
+build/
+*.whl
+*.egg-info/
+*.egg
+__pycache__/
+*.py[cod]
+*.pyo
+.mypy_cache/
+.pytest_cache/
+
+# Node (frontend)
+node_modules/
+maya_ui/dist/
+
+# ============================================================
+# ENVIRONMENT & SECRETS
+# ============================================================
+.venv/
+venv/
+env/
+.env
+.env.*
+!.env.example
+
+# ============================================================
+# LOGS & TEMPORARIES
+# ============================================================
+*.log
+*.tmp
+*.temp
+build_*.log
+maturin_log*.txt
+pytest_out.txt
+/tmp/
+
+# ============================================================
+# OS ARTIFACTS
+# ============================================================
+.DS_Store
+Thumbs.db
+desktop.ini
+$RECYCLE.BIN/
+
+# ============================================================
+# IDE & TOOLING
+# ============================================================
+.vscode/settings.json
+.idea/
+*.suo
+*.user
+
+# ============================================================
+# AUDIO TEST FILES (large WAVs generated during testing)
+# ============================================================
+*.wav
+*.mp3
+*.flac
+!maya_core/tests/fixtures/*.wav

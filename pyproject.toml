@@ -1,0 +1,28 @@
+[project]
+name = "maya_core"
+version = "0.1.0"
+description = "Core logic for Maya V2V AI"
+dependencies = [
+    "torch>=2.1.0",
+    "transformers>=4.36.0",
+    "accelerate>=0.25.0",
+    "bitsandbytes>=0.41.0",
+    "fastapi>=0.109.0",
+    "uvicorn>=0.27.0",
+    "websockets>=12.0",
+    "sounddevice>=0.4.6", # Fallback audio
+    "numpy>=1.26.0",
+    "scipy>=1.11.0",
+
+    "maturin>=1.4.0", # For building rust extension
+]
+
+[build-system]
+requires = ["setuptools>=61.0", "maturin>=1.4.0"]
+build-backend = "maturin" # Use maturin to build pyo3 extension seamlessly
+
+[tool.maturin]
+python-source = "maya_core"
+module-name = "maya_audio"
+manifest-path = "maya_audio/Cargo.toml"
+
