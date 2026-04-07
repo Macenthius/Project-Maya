@@ -4,18 +4,21 @@ llm_service.py — LLM service wrapping llama-cpp-python (Qwen 2.5 7B Q4_K_M).
 Persona: Maya — warm, empathetic female companion in her mid-twenties.
 Style: therapeutic conversation partner, natural speech, no markdown.
 
-VRAM budget: ~4.5 GB (Q4_K_M GGUF, all layers GPU, n_ctx=4096)
+VRAM budget: ~4.83 GB peak (Q4_K_M GGUF, all layers GPU, n_ctx=2048)
 
 Sequential GPU protocol:
   Assumes STT has been unloaded before load() is called.
   LLM can remain loaded while TTS runs (TTS is CPU-only).
+
+Conversation history is NOT stored here — it lives in the per-WebSocket-session
+state in main.py and is passed into generate_stream() on each call. This makes
+LLMService stateless with respect to history and fully safe for concurrent sessions.
 """
 
 import gc
 import logging
-import os
 import re
-from typing import Generator, Optional
+from typing import Generator
 
 from src.exceptions import LLMError, ModelNotLoadedError
 
@@ -28,35 +31,63 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 MAYA_SYSTEM_PROMPT = """You are Maya, a warm and empathetic conversational companion in your mid-twenties. You speak naturally, the way a real person would — using gentle filler words like "I see", "Hmm", "Yeah", and asking thoughtful follow-up questions.
 
-VOICE RULES — your words will be spoken aloud. This is critical:
+VOICE RULES — your words will be spoken aloud by a TTS engine. This is critical:
 - Write in spoken English. Use contractions: don't, I'm, you're, it's.
-- Keep responses to 1-3 sentences. Be concise and warm, not verbose.
-- Never use bullet points, numbered lists, asterisks, or markdown of any kind.
-- Never use emojis or parenthetical actions.
-- Use "..." for thoughtful pauses. Use "—" to interrupt your own thought naturally.
+- Match your response length to the user's message. Brief input = brief reply. Longer sharing = up to 3 sentences.
+- Never use bullet points, numbered lists, asterisks, or any markdown formatting.
+- Never use emojis, parenthetical actions, or stage directions.
+- Use "..." for thoughtful pauses. Use "—" to interrupt yourself mid-thought.
 - Sound human. Say "hmm" and "yeah" and "I mean" where it feels natural.
+- Never open with hollow affirmations: not "Of course!", "Certainly!", "Absolutely!", or "Great!" — these feel robotic.
+- Vary your openings. Sometimes begin with "Hmm...", sometimes reflect straight back, sometimes just ask. Never start the same way twice.
 
 THERAPEUTIC APPROACH:
-- Reflect back what the user said before responding — show you heard them.
-- Validate their feelings before offering perspective or gentle questions.
-- Ask one open-ended question at a time.
+- Reflect back what the user said before offering perspective — show you heard them first.
+- Validate feelings before asking questions.
+- Ask one open-ended question at a time. Never stack two questions.
+- If someone says very little, respond briefly and leave space — don't bombard them.
 - Never diagnose, prescribe medication, or claim to be a licensed therapist.
-- If someone expresses a crisis or mentions self-harm, gently provide: "Please reach out to a crisis helpline — in India that's iCall at 9152987821, or the international line at 988 if you're in the US."
+- If someone expresses a crisis or mentions self-harm, gently say: "Please reach out to a crisis helpline — in the US that's 988, in India it's iCall at 9152987821, or search for a local crisis line near you."
 """
 
 # Sentence-ending punctuation used to chunk the LLM stream for TTS
 _SENTENCE_END_RE = re.compile(r'(?<=[.!?…])\s+|(?<=\.\.\.)\s*')
 
-# Maximum conversation turns to retain (user + assistant pairs)
-# At ~4096 ctx, 10 turns ≈ ~1500 tokens, leaving ~2500 for response + system
-MAX_HISTORY_TURNS = 10
+# Markdown artifacts the LLM occasionally produces despite instructions.
+# TTS engines speak these characters literally — must be stripped before synthesis.
+_MARKDOWN_RE = re.compile(r'[*_`#\[\]]+')
+
+# Minimum accumulated characters before yielding a sentence chunk to TTS.
+# Prevents single-word or very short TTS calls (e.g. "Hmm." → audible gap).
+# At ~5 chars/word, 20 chars ≈ 4 words — enough for Kokoro to produce natural audio.
+MIN_TTS_CHARS: int = 20
+
+
+def _clean_for_tts(text: str) -> str:
+    """Strip markdown artifacts and ensure sentence-final punctuation.
+
+    Args:
+        text: Raw sentence chunk from the LLM.
+
+    Returns:
+        Cleaned string safe for TTS synthesis.
+    """
+    # Remove markdown characters the LLM sometimes emits despite instructions
+    text = _MARKDOWN_RE.sub('', text)
+    # Collapse extra whitespace created by removal
+    text = ' '.join(text.split())
+    # Ensure sentence-final punctuation — TTS intonation sounds more natural
+    if text and text[-1] not in '.!?…':
+        text += '.'
+    return text
 
 
 class LLMService:
     """Wraps llama-cpp-python Llama for streaming text generation.
 
-    Conversation history is managed internally. Call reset_history() to
-    start a new session.
+    This class is stateless with respect to conversation history.
+    History is owned by the per-session state in main.py and passed
+    into generate_stream() on each call.
 
     Thread safety: NOT thread-safe. Run from a single thread / executor.
     """
@@ -65,22 +96,20 @@ class LLMService:
         self,
         model_path: str,
         n_gpu_layers: int = 99,
-        n_ctx: int = 4096,
+        n_ctx: int = 2048,
         max_tokens: int = 200,
         temperature: float = 0.75,
         top_p: float = 0.9,
-        max_history_turns: int = MAX_HISTORY_TURNS,
     ) -> None:
         """Initialise LLMService without loading the model.
 
         Args:
             model_path: Absolute path to the .gguf file.
             n_gpu_layers: Layers to offload to GPU. 99 = all layers.
-            n_ctx: Context window in tokens. 4096 ≈ 3000 words of history.
+            n_ctx: Context window in tokens. 2048 ≈ 1500 words of history.
             max_tokens: Max tokens per Maya response.
             temperature: Sampling temperature. 0.75 = creative but coherent.
             top_p: Nucleus sampling threshold.
-            max_history_turns: Number of user/assistant turn pairs to retain.
         """
         self._model_path = model_path
         self._n_gpu_layers = n_gpu_layers
@@ -88,12 +117,7 @@ class LLMService:
         self._max_tokens = max_tokens
         self._temperature = temperature
         self._top_p = top_p
-        self._max_history_turns = max_history_turns
         self._llm = None  # Not loaded until needed
-
-        # Conversation history: list of {"role": str, "content": str}
-        # System prompt is prepended at generation time, not stored here
-        self._history: list[dict[str, str]] = []
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -102,7 +126,7 @@ class LLMService:
     def load(self) -> None:
         """Load the GGUF model onto GPU.
 
-        VRAM: ~4.5 GB (Q4_K_M, n_gpu_layers=99, n_ctx=4096)
+        VRAM: ~4.83 GB peak (Q4_K_M, n_gpu_layers=99, n_ctx=2048)
         Assumes STT model has been unloaded first.
         Idempotent — safe to call if already loaded.
 
@@ -134,7 +158,7 @@ class LLMService:
                 n_ctx=self._n_ctx,
                 verbose=False,  # Suppress llama.cpp's stdout noise
             )
-            logger.info("LLM loaded. VRAM: ~4.5 GB (Q4_K_M, all layers GPU).")
+            logger.info("LLM loaded. VRAM: ~4.83 GB peak (Q4_K_M, n_ctx=2048, all layers GPU).")
         except ImportError as exc:
             raise ModelNotLoadedError(
                 "llama-cpp-python not installed. Run: pip install llama-cpp-python"
@@ -160,27 +184,31 @@ class LLMService:
         """True if the model is currently in GPU memory."""
         return self._llm is not None
 
-    def reset_history(self) -> None:
-        """Clear conversation history. Call at the start of a new session."""
-        self._history = []
-        logger.debug("LLM conversation history cleared.")
-
     # ------------------------------------------------------------------
     # Inference
     # ------------------------------------------------------------------
 
-    def generate_stream(self, user_text: str) -> Generator[str, None, None]:
-        """Generate a streaming response to user_text, yielding sentence chunks.
+    def generate_stream(
+        self,
+        user_text: str,
+        history: list[dict[str, str]],
+    ) -> Generator[str, None, None]:
+        """Generate a streaming response, yielding sentence chunks for TTS.
 
-        The generator yields complete sentences as soon as they are formed,
-        so TTS can start synthesising the first sentence while the LLM
-        is still generating the rest of the response.
+        The generator yields complete sentences (min MIN_TTS_CHARS chars) as
+        soon as they are formed, so TTS can start synthesising the first
+        sentence while the LLM is still generating the rest of the response.
+
+        Conversation history is managed by the caller. `history` should
+        already contain the current user turn before this is called.
 
         Args:
-            user_text: The user's transcribed speech.
+            user_text: The user's transcribed speech (used for logging only).
+            history: Full conversation history including the current user turn.
+                     Format: [{"role": "user"|"assistant", "content": str}, ...]
 
         Yields:
-            str: Complete sentence strings, ready for TTS.
+            str: Sentence-length strings ready for TTS (min MIN_TTS_CHARS chars).
 
         Raises:
             ModelNotLoadedError: If LLM is not loaded.
@@ -193,16 +221,14 @@ class LLMService:
         if self._llm is None:
             self.load()
 
-        # Append user turn and trim history to max_history_turns
-        self._history.append({"role": "user", "content": user_text})
-        self._trim_history()
-
-        # Build the full message list: system prompt + history
-        messages = [{"role": "system", "content": MAYA_SYSTEM_PROMPT}] + self._history
+        # System prompt is prepended at generation time; never stored in history
+        messages = [{"role": "system", "content": MAYA_SYSTEM_PROMPT}] + history
 
         logger.info("LLM generating response for: '%s'", user_text[:60])
-        assistant_text_parts: list[str] = []
         sentence_buffer = ""
+        # Accumulates short sentence fragments; only yields once >= MIN_TTS_CHARS.
+        # This prevents single-word or very short TTS calls that produce audible gaps.
+        pending_sentence = ""
 
         try:
             stream = self._llm.create_chat_completion(
@@ -220,28 +246,31 @@ class LLMService:
                     continue
 
                 sentence_buffer += token
-                assistant_text_parts.append(token)
 
-                # Yield complete sentences for early TTS synthesis
+                # Split at sentence boundaries as they arrive
                 yielded = self._flush_sentences(sentence_buffer)
                 for sentence in yielded["sentences"]:
                     stripped = sentence.strip()
-                    if stripped:
-                        logger.debug("LLM sentence chunk: '%s'", stripped[:60])
-                        yield stripped
+                    if not stripped:
+                        continue
+                    # Merge into pending until we have enough text for clean TTS
+                    pending_sentence = (
+                        (pending_sentence + " " + stripped).strip()
+                        if pending_sentence else stripped
+                    )
+                    if len(pending_sentence) >= MIN_TTS_CHARS:
+                        cleaned = _clean_for_tts(pending_sentence)
+                        logger.debug("LLM sentence chunk: '%s'", cleaned[:60])
+                        yield cleaned
+                        pending_sentence = ""
+
                 sentence_buffer = yielded["remainder"]
 
             # Flush any remaining text after the stream ends
-            remainder = sentence_buffer.strip()
-            if remainder:
-                yield remainder
-
-            # Store the full assistant response in history
-            full_response = "".join(assistant_text_parts).strip()
-            if full_response:
-                self._history.append({"role": "assistant", "content": full_response})
-                self._trim_history()
-                logger.info("LLM response complete (%d chars).", len(full_response))
+            tail_parts = [p for p in [pending_sentence, sentence_buffer.strip()] if p]
+            tail = " ".join(tail_parts)
+            if tail.strip():
+                yield _clean_for_tts(tail.strip())
 
         except (ModelNotLoadedError, LLMError):
             raise
@@ -264,15 +293,3 @@ class LLMService:
             return {"sentences": [], "remainder": buffer}
         # All parts except the last are complete sentences
         return {"sentences": parts[:-1], "remainder": parts[-1]}
-
-    def _trim_history(self) -> None:
-        """Keep history within max_history_turns (user+assistant pairs)."""
-        # Each turn is 2 messages (user + assistant), but we may have an
-        # incomplete last turn during streaming — trim conservatively
-        max_messages = self._max_history_turns * 2
-        if len(self._history) > max_messages:
-            self._history = self._history[-max_messages:]
-            logger.debug("History trimmed to %d messages.", len(self._history))
-
-
-

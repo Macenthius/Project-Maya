@@ -53,31 +53,183 @@
   }
 }
 
-@layer utilities {
-  .sesame-panel {
-    background-color: var(--color-card);
-    color: var(--color-card-foreground);
-    transition: background-color 0.2s ease, transform 0.1s ease;
-  }
-  .sesame-panel:hover {
-    background-color: var(--color-primary);
-  }
+/* ---- Orb ----------------------------------------------------------- */
+
+.orb {
+  width: 160px;
+  height: 160px;
+  border-radius: 50%;
+  will-change: transform, background;
+  transition: background 1.8s ease, box-shadow 1.2s ease;
 }
 
+/* Idle — slow sage breathe. Shown when inactive or first loaded. */
+.orb-idle {
+  background: radial-gradient(circle at 38% 35%, #cdd8a8, #a8bb84);
+  box-shadow: 0 10px 40px rgba(150, 180, 110, 0.22);
+  animation: orb-breathe 5s ease-in-out infinite;
+}
 
-/* Animations */
+/* Listening — slightly more vivid, quicker breathe. */
+.orb-listening {
+  background: radial-gradient(circle at 38% 35%, #b8d49a, #8bba68);
+  box-shadow: 0 10px 44px rgba(110, 175, 80, 0.28);
+  animation: orb-breathe 3.5s ease-in-out infinite;
+}
+
+/* Thinking — warm amber. Slow shimmer signals internal activity. */
+.orb-thinking {
+  background: radial-gradient(circle at 38% 35%, #d4c88e, #baa464);
+  box-shadow: 0 10px 44px rgba(190, 160, 90, 0.28);
+  animation: orb-thinking 2.8s ease-in-out infinite;
+}
+
+/* Speaking — soft blue-sage. Calm, outward energy. */
+.orb-speaking {
+  background: radial-gradient(circle at 38% 35%, #a8c4d4, #7aa6bc);
+  box-shadow: 0 10px 44px rgba(120, 165, 195, 0.32);
+  animation: orb-speaking 1.9s ease-in-out infinite;
+}
+
+/* Pulse rings — shown when the user is speaking into the mic */
+.orb-ring {
+  background: radial-gradient(circle, rgba(110, 175, 80, 0.14), transparent 70%);
+}
+
+/* ---- Animations ------------------------------------------------------ */
+
 @keyframes orb-breathe {
-  0%, 100% { transform: scale(1); opacity: 0.8; }
-  50% { transform: scale(1.05); opacity: 1; }
+  0%, 100% { transform: scale(1);    opacity: 0.82; }
+  50%       { transform: scale(1.05); opacity: 1;    }
 }
-.animate-orb {
-  animation: orb-breathe 4s ease-in-out infinite;
+
+@keyframes orb-thinking {
+  0%, 100% { transform: scale(1);    opacity: 0.88; }
+  40%      { transform: scale(1.04); opacity: 1;    }
+  70%      { transform: scale(0.97); opacity: 0.82; }
+}
+
+@keyframes orb-speaking {
+  0%, 100% { transform: scale(1);    }
+  50%      { transform: scale(1.055); }
 }
 
 @keyframes pulse-ring {
-  0% { transform: scale(0.8); opacity: 0.5; }
-  100% { transform: scale(1.5); opacity: 0; }
+  0%   { transform: scale(0.82); opacity: 0.5; }
+  100% { transform: scale(1.55); opacity: 0;   }
 }
 .animate-pulse-ring {
-  animation: pulse-ring 2s cubic-bezier(0.215, 0.61, 0.355, 1) infinite;
+  animation: pulse-ring 2.2s cubic-bezier(0.215, 0.61, 0.355, 1) infinite;
+}
+
+/* Transcript message container fade-in */
+@keyframes message-fade-in {
+  from { opacity: 0; transform: translateY(7px); }
+  to   { opacity: 1; transform: translateY(0);   }
+}
+.animate-message-in {
+  animation: message-fade-in 0.4s ease-out both;
+}
+
+/* Word-by-word reveal for transcript text.
+   Each word starts invisible and fades up with a staggered animation-delay
+   set inline. New messages animate in; existing messages don't re-animate
+   because their DOM nodes are stable (React keys on message id). */
+@keyframes word-reveal {
+  from { opacity: 0; transform: translateY(3px); }
+  to   { opacity: 1; transform: translateY(0);   }
+}
+.word-reveal {
+  opacity: 0;
+  display: inline;
+  animation: word-reveal 0.22s ease-out forwards;
+}
+
+/* Interrupt ring — fast single pulse when user speaks over Maya.
+   Distinct from the slower pulse-ring that shows during normal speech. */
+.orb-ring-interrupt {
+  background: radial-gradient(circle, rgba(110, 175, 80, 0.18), transparent 70%);
+}
+
+@keyframes interrupt-ring {
+  0%   { transform: scale(0.88); opacity: 0.65; }
+  100% { transform: scale(1.48); opacity: 0;    }
+}
+.animate-interrupt-ring {
+  animation: interrupt-ring 0.75s cubic-bezier(0.215, 0.61, 0.355, 1) infinite;
+}
+
+/* Push-to-talk toggle button */
+.ptt-toggle {
+  color: hsl(var(--foreground) / 0.22);
+}
+.ptt-toggle:hover {
+  color: hsl(var(--foreground) / 0.42);
+}
+/* Active (PTT mode on) — slightly brighter to signal engaged state */
+.ptt-toggle[data-active="true"] {
+  color: hsl(var(--foreground) / 0.38);
+}
+
+/* ── Phase 10: Voice selector ─────────────────────────────────────────────── */
+/* Voice persona buttons — minimal, matches the ptt-toggle style family. */
+.voice-btn {
+  color: hsl(var(--foreground) / 0.20);
+  font-size: 0.48rem;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  transition: color 0.3s ease;
+  user-select: none;
+}
+.voice-btn:hover {
+  color: hsl(var(--foreground) / 0.42);
+}
+/* Active voice — more visible to confirm selection without being loud */
+.voice-btn[data-active="true"] {
+  color: hsl(var(--foreground) / 0.52);
+}
+
+/* ── Phase 10: Mood indicator ─────────────────────────────────────────────── */
+/* Ambient one-word affect label beneath the orb controls. Italic + muted. */
+.mood-indicator {
+  color: hsl(var(--foreground) / 0.20);
+  font-size: 0.46rem;
+  letter-spacing: 0.20em;
+  text-transform: uppercase;
+  font-style: italic;
+  user-select: none;
+  transition: opacity 0.8s ease;
+}
+
+/* ── Phase 10: Session recap ──────────────────────────────────────────────── */
+/* Compact card shown after the session ends. */
+.session-recap {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  padding: 12px 28px;
+  border: 1px solid hsl(var(--border) / 0.35);
+  border-radius: 0.75rem;
+  background: hsl(var(--card) / 0.30);
+}
+.session-recap-stat {
+  font-size: 0.58rem;
+  letter-spacing: 0.16em;
+  text-transform: uppercase;
+  color: hsl(var(--foreground) / 0.35);
+  user-select: none;
+}
+.session-recap-close {
+  position: absolute;
+  top: 7px;
+  right: 10px;
+  font-size: 0.8rem;
+  line-height: 1;
+  color: hsl(var(--foreground) / 0.22);
+  transition: color 0.2s ease;
+}
+.session-recap-close:hover {
+  color: hsl(var(--foreground) / 0.45);
 }

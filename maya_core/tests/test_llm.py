@@ -3,6 +3,10 @@ test_llm.py — Unit tests for LLMService.
 
 All tests run WITHOUT GPU or llama-cpp-python installed.
 llama_cpp.Llama is fully mocked at module-import time.
+
+Conversation history is now owned by the caller (main.py per-session state),
+not by LLMService. These tests verify that generate_stream() uses the history
+it receives and yields well-formed sentence chunks.
 """
 
 import sys
@@ -37,9 +41,13 @@ def _build_mock_llama_cpp():
 
 
 _mock_llama_cpp, _mock_llm = _build_mock_llama_cpp()
-sys.modules.setdefault("llama_cpp", _mock_llama_cpp)
+# Force-override: conftest.py injects a generic llama_cpp mock first (module-level).
+# setdefault() would silently keep that generic mock, causing generate_stream to
+# iterate over a plain MagicMock (which yields nothing). Override to ensure the
+# test-specific mock with the crafted _mock_completion side_effect is used.
+sys.modules["llama_cpp"] = _mock_llama_cpp
 
-from src.services.llm_service import LLMService  # noqa: E402
+from src.services.llm_service import LLMService, MIN_TTS_CHARS  # noqa: E402
 from src.exceptions import LLMError, ModelNotLoadedError  # noqa: E402
 
 
@@ -50,7 +58,6 @@ from src.exceptions import LLMError, ModelNotLoadedError  # noqa: E402
 @pytest.fixture()
 def llm(tmp_path):
     """Fresh LLMService with a dummy model path."""
-    # Create a dummy file so the existence check passes
     dummy_gguf = tmp_path / "qwen.gguf"
     dummy_gguf.write_bytes(b"GGUF")
     return LLMService(
@@ -89,35 +96,49 @@ class TestLLMServiceLifecycle:
         with pytest.raises(ModelNotLoadedError):
             svc.load()
 
-    def test_reset_history_clears_history(self, llm):
-        llm._history = [{"role": "user", "content": "test"}]
-        llm.reset_history()
-        assert llm._history == []
-
 
 class TestLLMServiceGenerate:
     def test_generate_stream_yields_sentences(self, llm):
-        sentences = list(llm.generate_stream("I've been feeling anxious lately."))
+        sentences = list(llm.generate_stream("I've been feeling anxious lately.", []))
         assert len(sentences) >= 1
         assert all(isinstance(s, str) for s in sentences)
         assert all(len(s) > 0 for s in sentences)
 
-    def test_generate_stream_appends_to_history(self, llm):
-        list(llm.generate_stream("Hello"))
-        # After generation, history should have user + assistant turns
-        assert any(m["role"] == "user" for m in llm._history)
-        assert any(m["role"] == "assistant" for m in llm._history)
-
     def test_generate_stream_skips_empty_input(self, llm):
-        sentences = list(llm.generate_stream("   "))
+        sentences = list(llm.generate_stream("   ", []))
         assert sentences == []
 
-    def test_generate_stream_trims_history_at_max(self, llm):
-        """History should not grow beyond max_history_turns * 2 messages."""
-        llm._max_history_turns = 2
-        for i in range(10):
-            list(llm.generate_stream(f"Message {i}"))
-        assert len(llm._history) <= 4  # 2 turns × 2 messages each
+    def test_generate_stream_passes_history_to_llm(self, llm):
+        """LLM call should include provided history messages."""
+        history = [
+            {"role": "user", "content": "Hello"},
+            {"role": "assistant", "content": "Hi there!"},
+        ]
+        list(llm.generate_stream("How are you?", history))
+        call_kwargs = _mock_llm.create_chat_completion.call_args
+        messages_sent = call_kwargs.kwargs.get("messages") or call_kwargs.args[0]
+        # System prompt + 2 history turns + current user turn should all be present
+        roles = [m["role"] for m in messages_sent]
+        assert roles[0] == "system"
+        assert "user" in roles
+        assert "assistant" in roles
+
+    def test_generate_stream_no_mutation_of_history(self, llm):
+        """generate_stream must not modify the caller's history list."""
+        history: list[dict] = []
+        list(llm.generate_stream("Test input", history))
+        # History remains unchanged — caller owns mutation
+        assert history == []
+
+    def test_generate_stream_yields_above_min_tts_chars(self, llm):
+        """Every yielded chunk should meet or exceed MIN_TTS_CHARS."""
+        sentences = list(llm.generate_stream("Tell me something.", []))
+        # The final flush chunk may be shorter if it's the only remaining text
+        if len(sentences) > 1:
+            for s in sentences[:-1]:
+                assert len(s) >= MIN_TTS_CHARS, (
+                    f"Chunk '{s}' is shorter than MIN_TTS_CHARS={MIN_TTS_CHARS}"
+                )
 
 
 class TestLLMServiceSentenceChunking:

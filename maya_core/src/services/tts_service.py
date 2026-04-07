@@ -123,13 +123,15 @@ class TTSService:
     # Inference
     # ------------------------------------------------------------------
 
-    def synthesize(self, text: str) -> np.ndarray:
+    def synthesize(self, text: str, voice: str | None = None) -> np.ndarray:
         """Synthesize text to a float32 audio array.
 
         Args:
             text: The sentence to speak. Should be plain English with no
                   markdown, bullets, or special characters (these will be
                   spoken literally by the TTS engine).
+            voice: Kokoro voice preset to use. If None, uses the voice
+                   configured at construction time (self._voice).
 
         Returns:
             float32 numpy array at TTS_OUTPUT_SAMPLE_RATE (24,000 Hz).
@@ -148,11 +150,15 @@ class TTSService:
         if self._kokoro is None:
             self.load()
 
+        # Voice override: caller can switch persona per-utterance without
+        # reloading the model (all voices are embedded in voices-v1.0.bin).
+        active_voice = voice if voice is not None else self._voice
+
         try:
             # Kokoro.create() returns (samples: ndarray, sample_rate: int)
             samples, sample_rate = self._kokoro.create(
                 text,
-                voice=self._voice,
+                voice=active_voice,
                 speed=self._speed,
                 lang=self._lang,
             )

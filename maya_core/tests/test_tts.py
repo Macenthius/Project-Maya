@@ -124,6 +124,29 @@ class TestTTSServiceSynthesize:
         """If kokoro returns non-float32, service should coerce it."""
         tts.load()
         int_audio = np.ones(24000, dtype=np.int16)
+        # Reset any side_effect left by test_synthesize_raises_audio_pipeline_error_on_failure.
+        # Both tests share the same mock kokoro instance (conftest singleton); side_effect
+        # takes precedence over return_value, so it must be cleared explicitly.
+        tts._kokoro.create.side_effect = None
         tts._kokoro.create.return_value = (int_audio, 24000)
         result = tts.synthesize("Test coercion.")
         assert result.dtype == np.float32
+
+    def test_synthesize_uses_voice_override_when_provided(self, tts):
+        """A voice= kwarg must be forwarded to kokoro.create() instead of self._voice."""
+        tts.load()
+        tts._kokoro.create.side_effect = None
+        tts._kokoro.create.return_value = (np.zeros(24000, dtype=np.float32), 24000)
+        tts.synthesize("Hello.", voice="am_adam")
+        call_kwargs = tts._kokoro.create.call_args
+        # kokoro.create() is called with voice= as a keyword arg
+        assert call_kwargs.kwargs.get("voice") == "am_adam"
+
+    def test_synthesize_uses_default_voice_when_no_override(self, tts):
+        """Without a voice= kwarg, synthesize() must use the voice from __init__."""
+        tts.load()
+        tts._kokoro.create.side_effect = None
+        tts._kokoro.create.return_value = (np.zeros(24000, dtype=np.float32), 24000)
+        tts.synthesize("Hello.")
+        call_kwargs = tts._kokoro.create.call_args
+        assert call_kwargs.kwargs.get("voice") == "af_bella"

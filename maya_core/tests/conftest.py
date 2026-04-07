@@ -22,6 +22,7 @@ from unittest.mock import MagicMock, patch
 
 import numpy as np
 import pytest
+from fastapi.testclient import TestClient
 
 
 # ---------------------------------------------------------------------------
@@ -149,7 +150,12 @@ def mock_tts_service():
 @pytest.fixture()
 def test_app(mock_audio_service, mock_stt_service, mock_llm_service, mock_tts_service):
     """
-    Returns (FastAPI app, mock_vad) with all heavy services replaced by mocks.
+    Yields (TestClient, mock_vad) with all heavy services replaced by mocks.
+
+    The TestClient is entered as a context manager so the mock lifespan runs
+    before any WebSocket connection is attempted. Without this, FastAPI's
+    lifespan startup never fires and vad_engine_factory is left unbound,
+    causing a NameError inside websocket_endpoint.
 
     Critical: we override app.router.lifespan_context with a no-op that simply
     injects mocks and yields. This prevents the real lifespan from loading
@@ -171,15 +177,18 @@ def test_app(mock_audio_service, mock_stt_service, mock_llm_service, mock_tts_se
         main_module.stt_service = mock_stt_service
         main_module.llm_service = mock_llm_service
         main_module.tts_service = mock_tts_service
-        # VAD factory: called once per WS session, returns our controllable mock
-        main_module.vad_engine_factory = lambda: mock_vad
+        # VAD factory: called once per WS session with threshold= kwarg
+        main_module.vad_engine_factory = lambda threshold=0.5: mock_vad
         yield
         # Teardown (nothing to actually stop in mock services)
 
     # Override the app's lifespan BEFORE TestClient enters it
     main_module.app.router.lifespan_context = _mock_lifespan
 
-    return main_module.app, mock_vad
+    # Enter the TestClient as a context manager so lifespan startup runs
+    # before any test attempts a WebSocket connection.
+    with TestClient(main_module.app) as client:
+        yield client, mock_vad
 
 
 # ---------------------------------------------------------------------------

@@ -1,20 +1,26 @@
 [project]
 name = "maya_core"
-version = "0.1.0"
-description = "Core logic for Maya V2V AI"
+version = "2.0.0"
+description = "Maya — STT + LLM + TTS voice pipeline (RTX 4050, 6 GB VRAM)"
 dependencies = [
-    "torch>=2.1.0",
-    "transformers>=4.36.0",
-    "accelerate>=0.25.0",
-    "bitsandbytes>=0.41.0",
+    # Silero VAD — requires CUDA build; install via requirements.txt for correct index URL
+    "torch>=2.4.0",
+    # Web server
     "fastapi>=0.109.0",
-    "uvicorn>=0.27.0",
+    "uvicorn[standard]>=0.27.0",
     "websockets>=12.0",
-    "sounddevice>=0.4.6", # Fallback audio
+    # STT: faster-whisper (CTranslate2 backend, ~500 MB VRAM)
+    "faster-whisper>=1.0.0",
+    # LLM: llama-cpp-python (GGUF, Q4_K_M, ~4.3 GB VRAM with n_ctx=2048)
+    # Build with CUDA: CMAKE_ARGS="-DGGML_CUDA=on" pip install llama-cpp-python
+    "llama-cpp-python>=0.2.90",
+    # TTS: kokoro-onnx (ONNX Runtime, CPU-only, 0 VRAM)
+    "kokoro-onnx>=0.4.0",
+    # Core utilities
     "numpy>=1.26.0",
-    "scipy>=1.11.0",
-
-    "maturin>=1.4.0", # For building rust extension
+    "pydantic>=2.0.0",
+    # Rust extension build tool
+    "maturin>=1.4.0",
 ]
 
 [build-system]

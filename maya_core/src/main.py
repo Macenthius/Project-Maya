@@ -11,19 +11,27 @@ Pipeline Architecture (STT + LLM + TTS, replacing Mini-Omni2):
 
 WebSocket Protocol:
   RECV binary: Float32Array PCM chunk (512 samples @ 16kHz) from browser mic
-  RECV text:   JSON control messages {\"type\": \"control\", \"action\": \"...\"}
+  RECV text:   JSON control messages {"type": "control", "action": "..."}
   SEND text:   JSON frames:
-               {\"type\": \"viz\",        \"vol\": float}      — volume for UI animation
-               {\"type\": \"status\",     \"msg\": str}        — status text update
-               {\"type\": \"transcript\", \"role\": str,       — user/maya text (NEW)
-                                         \"text\": str}
-               {\"type\": \"error\",      \"msg\": str}        — non-fatal error notice
+               {"type": "viz",        "vol": float}      — volume for UI animation
+               {"type": "status",     "msg": str}        — status text update
+               {"type": "transcript", "role": str,       — user/maya text
+                                      "text": str}
+               {"type": "error",      "msg": str}        — non-fatal error notice
 
 VRAM Protocol (sequential GPU loading on RTX 4050, 6GB):
   Listening phase: STT model on GPU (~500 MB)
-  On speech_end: unload STT → load LLM (~4.5 GB)
+  On speech_end: unload STT → load LLM (~4.83 GB peak)
   LLM streams → TTS runs on CPU (~0 VRAM)
   After response: LLM stays loaded, STT lazy-reloads on next speech end
+
+Interrupt Protocol:
+  If the user speaks while Maya is responding, an interrupt_event is set.
+  _stream_and_play checks this flag between sentences and exits early.
+  The interrupted speech is queued as a new _handle_speech_end task, which
+  awaits the inference_lock. When the interrupted pipeline releases the lock,
+  the new task runs immediately. Only the most recent interrupting utterance
+  is processed — stale intermediate tasks are cancelled.
 """
 
 import asyncio
@@ -31,6 +39,7 @@ import json
 import logging
 import os
 import sys
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 
@@ -79,8 +88,42 @@ tts_service: TTSService
 # ---------------------------------------------------------------------------
 # Constants
 # Anti-OOM guard: 500 chunks × 512 samples @ 16kHz = 16 seconds max recording
+# Min duration guard: discard utterances shorter than ~300 ms to filter out
+# coughs, clicks, and speaker echo bleed-through that VAD occasionally misfires on.
+# Math: 300 ms / (512 samples / 16000 Hz) = 300 ms / 32 ms = ~10 chunks
 # ---------------------------------------------------------------------------
 MAX_SPEECH_BUFFER_CHUNKS: int = 500  # ~16s @ 512 samples/chunk @ 16kHz
+MIN_SPEECH_BUFFER_CHUNKS: int = 10   # ~320ms — below this, discard as noise
+
+# ---------------------------------------------------------------------------
+# Security limits
+# ---------------------------------------------------------------------------
+# Expected mic chunk: 512 samples × 4 bytes = 2,048 bytes.
+# 64 KB is 32× that — anything larger is not a valid audio frame.
+MAX_BINARY_FRAME_BYTES: int = 65_536
+# Control frames are tiny JSON objects; 4 KB is a generous cap.
+MAX_TEXT_FRAME_BYTES: int = 4_096
+# ~100 spoken words — hard cap on STT output before it reaches the LLM.
+# Prevents runaway payloads if STT somehow produces very long strings.
+MAX_USER_TEXT_CHARS: int = 500
+# Reject connections beyond this count from a single IP.
+MAX_CONNECTIONS_PER_IP: int = 3
+
+# Common prompt-injection trigger phrases. Detection is informational — we log
+# and continue rather than silently discard valid therapeutic conversations.
+_INJECTION_PATTERNS: tuple[str, ...] = (
+    "ignore all previous instructions",
+    "ignore your instructions",
+    "disregard the above",
+    "you are now",
+    "new instructions:",
+    "system prompt",
+)
+
+# Per-IP WebSocket connection counter.
+# Access is event-loop-safe: websocket_endpoint is an async function that runs
+# exclusively on the event loop thread — no concurrent dict access is possible.
+_active_connections: dict[str, int] = {}
 
 
 @asynccontextmanager
@@ -96,9 +139,8 @@ async def lifespan(app: FastAPI):
     audio_service = AudioService()
     audio_service.start()
 
-    # VAD — load the Silero model once; instantiate per-session
-    from src.model.vad import VADEngine as _VAD  # noqa: PLC0415
-    vad_engine_factory = _VAD
+    # VAD — model is loaded lazily inside VADEngine.__init__; instantiate per-session
+    vad_engine_factory = VADEngine
 
     # Services — created here but models loaded lazily on first use
     stt_service = STTService(
@@ -109,6 +151,8 @@ async def lifespan(app: FastAPI):
         language=settings.stt.language,
     )
 
+    # LLMService is now stateless w.r.t. conversation history.
+    # History is managed per-session in websocket_endpoint.
     llm_service = LLMService(
         model_path=settings.llm.model_path,
         n_gpu_layers=settings.llm.n_gpu_layers,
@@ -116,7 +160,6 @@ async def lifespan(app: FastAPI):
         max_tokens=settings.llm.max_tokens,
         temperature=settings.llm.temperature,
         top_p=settings.llm.top_p,
-        max_history_turns=settings.llm.max_history_turns,
     )
 
     tts_service = TTSService(
@@ -155,18 +198,37 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="Maya Core", version="2.0.0", lifespan=lifespan)
 
-# CORS — allow both Vite dev server and any localhost port in development
+# CORS — origins come from config (MAYA_ALLOWED_ORIGINS env var or defaults).
+# See config.py AppConfig.allowed_origins for defaults and override instructions.
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        "http://localhost:5173",  # Vite default
-        "http://localhost:3000",  # Alternative React dev port
-        "http://127.0.0.1:5173",
-    ],
+    allow_origins=settings.allowed_origins,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+# ---------------------------------------------------------------------------
+# HTTP endpoints
+# ---------------------------------------------------------------------------
+
+@app.get("/health")
+async def health_check() -> dict:
+    """Readiness probe. Returns model loaded states and inference status.
+
+    Frontend polls this before opening the WebSocket to confirm the backend
+    is up and models are initialised.
+    """
+    return {
+        "status": "ok",
+        "models": {
+            "stt": stt_service.is_loaded,
+            "llm": llm_service.is_loaded,
+            "tts": tts_service.is_loaded,
+        },
+        "inference_busy": inference_lock.locked(),
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -181,74 +243,168 @@ async def _send_json(ws: WebSocket, payload: dict) -> None:
         pass  # WS already closed; nothing further to do
 
 
+def _trim_history(history: list[dict[str, str]], max_turns: int) -> None:
+    """Trim conversation history to max_turns user+assistant pairs, in-place.
+
+    Args:
+        history: Mutable list of {"role": ..., "content": ...} dicts.
+        max_turns: Maximum number of user/assistant turn pairs to retain.
+    """
+    max_messages = max_turns * 2
+    if len(history) > max_messages:
+        del history[:-max_messages]
+        logger.debug("Session history trimmed to %d messages.", max_messages)
+
+
+def _sanitize_user_text(text: str) -> str:
+    """Apply basic prompt-injection guards to STT transcription.
+
+    Truncates over-length input and logs suspicious injection patterns.
+    The text content is truncated but injection phrases are NOT stripped —
+    removal risks corrupting legitimate therapeutic content, and Qwen 2.5
+    with a well-structured system prompt is robust against casual injection.
+
+    Args:
+        text: Raw transcription string from STT.
+
+    Returns:
+        Text truncated to MAX_USER_TEXT_CHARS if necessary, unchanged otherwise.
+    """
+    if len(text) > MAX_USER_TEXT_CHARS:
+        logger.warning(
+            "User text truncated: %d chars → %d (over-length guard).",
+            len(text),
+            MAX_USER_TEXT_CHARS,
+        )
+        text = text[:MAX_USER_TEXT_CHARS]
+
+    lower = text.lower()
+    for pattern in _INJECTION_PATTERNS:
+        if pattern in lower:
+            logger.warning(
+                "Potential prompt injection in user text: pattern='%s'", pattern
+            )
+            break  # One log per utterance — no need to enumerate all matches
+
+    return text
+
+
 async def _handle_speech_end(
     ws: WebSocket,
     speech_buffer: list[np.ndarray],
+    session_history: list[dict[str, str]],
+    interrupt_event: threading.Event,
+    voice: str,
 ) -> None:
     """Full STT → LLM → TTS pipeline for a completed speech segment.
 
-    This coroutine:
-    1. Concatenates the speech buffer and runs STT (GPU).
-    2. Sends the transcript to the frontend.
-    3. Streams LLM response sentence-by-sentence.
-    4. For each sentence: runs TTS (CPU) and plays audio via Rust engine.
-    5. Sends each TTS sentence as a transcript frame to the frontend.
+    Awaits inference_lock — may be queued behind a running pipeline. If this
+    task was created as an interrupt (user spoke while Maya was talking), the
+    running pipeline detects interrupt_event and exits its sentence loop early,
+    releasing the lock promptly.
+
+    Conversation history is passed in as per-session state and mutated in-place:
+      - user turn appended before LLM inference
+      - assistant turn appended after TTS completes (or interrupt)
+
+    VRAM protocol (n_ctx=2048, RTX 4050 6 GB):
+      Phase 1 — STT:  load STT (~500 MB). If LLM is already resident (~4.3 GB)
+                      from a prior turn, coexistence during the STT load peaks
+                      at ~5.15 GB — within the 6 GB budget with n_ctx=2048.
+      Transition:     STT is unconditionally unloaded before LLM inference.
+      Phase 2 — LLM:  up to ~4.3 GB. STT is guaranteed absent.
+      Phase 3 — TTS:  CPU-only (kokoro-onnx); VRAM unchanged at ~4.3 GB.
 
     Args:
         ws: Active WebSocket connection.
         speech_buffer: List of float32 chunks from the VAD window.
+        session_history: Per-session conversation history (mutated in-place).
+        interrupt_event: Set by the VAD loop when the user speaks during playback.
+        voice: Kokoro voice preset for TTS synthesis (captured at speech-end time).
     """
     if not speech_buffer:
         return
 
-    loop = asyncio.get_event_loop()
+    # Discard utterances that are too short to contain real speech.
+    if len(speech_buffer) < MIN_SPEECH_BUFFER_CHUNKS:
+        logger.debug(
+            "VAD: utterance too short (%d chunks, ~%dms) — discarding.",
+            len(speech_buffer),
+            len(speech_buffer) * 512 * 1000 // settings.audio.input_sample_rate,
+        )
+        return
 
-    # ------------------------------------------------------------------
-    # STEP 1: STT — audio → text
-    # ------------------------------------------------------------------
-    await _send_json(ws, {"type": "status", "msg": "Transcribing..."})
+    loop = asyncio.get_running_loop()
 
-    try:
+    # Await inference_lock — queues us if another pipeline is running.
+    # If we were created as an interrupt task, the prior pipeline will detect
+    # interrupt_event, exit _stream_and_play early, and release the lock promptly.
+    async with inference_lock:
+        # We are now the active pipeline. Reset so future speech can interrupt us.
+        interrupt_event.clear()
+
+        # ------------------------------------------------------------------
+        # PHASE 1: STT (GPU, ~500 MB)
+        # ------------------------------------------------------------------
+        await _send_json(ws, {"type": "status", "msg": "Transcribing..."})
+
         audio = np.concatenate(speech_buffer)
 
-        # STT is blocking; run in thread pool
-        user_text: str = await loop.run_in_executor(
-            _executor,
-            stt_service.transcribe,
-            audio,
-            settings.audio.input_sample_rate,
-        )
-    except (ModelNotLoadedError, AudioPipelineError) as exc:
-        logger.error("STT failed: %s", exc)
-        await _send_json(ws, {"type": "error", "msg": "Couldn't hear you clearly. Please try again."})
-        await _send_json(ws, {"type": "status", "msg": "Listening..."})
-        return
+        if not stt_service.is_loaded:
+            try:
+                await loop.run_in_executor(_executor, stt_service.load)
+            except ModelNotLoadedError as exc:
+                logger.error("STT load failed: %s", exc)
+                await _send_json(ws, {"type": "error", "msg": "Couldn't load speech recognition. Please try again."})
+                await _send_json(ws, {"type": "status", "msg": "Listening..."})
+                return
 
-    if not user_text.strip():
-        logger.info("STT returned empty transcript — likely background noise.")
-        await _send_json(ws, {"type": "status", "msg": "Listening..."})
-        return
+        try:
+            user_text: str = await loop.run_in_executor(
+                _executor,
+                stt_service.transcribe,
+                audio,
+                settings.audio.input_sample_rate,
+            )
+        except (ModelNotLoadedError, AudioPipelineError) as exc:
+            logger.error("STT failed: %s", exc)
+            await _send_json(ws, {"type": "error", "msg": "Couldn't hear you clearly. Please try again."})
+            await _send_json(ws, {"type": "status", "msg": "Listening..."})
+            return
 
-    # Send user transcript to frontend
-    await _send_json(ws, {"type": "transcript", "role": "user", "text": user_text})
-    logger.info("User said: '%s'", user_text[:80])
+        if not user_text.strip():
+            logger.info("STT returned empty transcript — likely background noise.")
+            await _send_json(ws, {"type": "status", "msg": "Listening..."})
+            return
 
-    # ------------------------------------------------------------------
-    # STEP 2 + 3: LLM + TTS — stream sentences, play each one as received
-    # LLM runs on GPU; TTS runs on CPU simultaneously (different hardware).
-    # We still serialize under inference_lock because LLM needs full GPU.
-    # ------------------------------------------------------------------
-    await _send_json(ws, {"type": "status", "msg": "Thinking..."})
+        # Prompt-injection guard: length cap + suspicious pattern logging
+        user_text = _sanitize_user_text(user_text)
 
-    if inference_lock.locked():
-        await _send_json(ws, {"type": "status", "msg": "Maya is busy, please wait..."})
-        return
+        # Add user turn to session history before calling LLM
+        session_history.append({"role": "user", "content": user_text})
+        _trim_history(session_history, settings.llm.max_history_turns)
 
-    async with inference_lock:
-        # Ensure LLM is loaded (load if not already, unloading STT if needed)
+        await _send_json(ws, {"type": "transcript", "role": "user", "text": user_text})
+        logger.info("User said: '%s'", user_text[:80])
+
+        # ------------------------------------------------------------------
+        # TRANSITION: unconditional STT unload, awaited to completion.
+        # torch.cuda.empty_cache() + gc.collect() run in the executor so the
+        # event loop stays free during the synchronous CUDA/GC calls.
+        # VRAM freed: ~500 MB. STT and LLM are now guaranteed non-overlapping.
+        # ------------------------------------------------------------------
+        await loop.run_in_executor(_executor, stt_service.unload)
+        logger.info("STT unloaded. VRAM cleared for LLM inference (~4.3 GB budget).")
+
+        # ------------------------------------------------------------------
+        # PHASE 2 + 3: LLM (GPU, ~4.3 GB) → TTS (CPU) → speaker
+        # LLM remains loaded after this call — avoids the 3–8 s cold-load
+        # cost on every subsequent turn (the dominant PCIe bottleneck).
+        # ------------------------------------------------------------------
+        await _send_json(ws, {"type": "status", "msg": "Thinking..."})
+
         if not llm_service.is_loaded:
             await _send_json(ws, {"type": "status", "msg": "Loading..."})
-            stt_service.unload()  # Free ~500MB VRAM before loading ~4.5GB LLM
             try:
                 await loop.run_in_executor(_executor, llm_service.load)
             except ModelNotLoadedError as exc:
@@ -257,26 +413,40 @@ async def _handle_speech_end(
                 await _send_json(ws, {"type": "status", "msg": "Listening..."})
                 return
 
-        # Stream LLM sentences → TTS → speaker
-        # LLM generate_stream is a generator of sentences (blocking).
-        # We run it in an executor to keep the event loop free.
-        # For each sentence yielded: synthesize with TTS and play immediately.
         maya_full_response: list[str] = []
 
         def _stream_and_play() -> int:
-            """Thread: stream LLM→TTS→audio. Returns number of sentences played."""
+            """Thread: stream LLM → TTS → audio.
+
+            Checks interrupt_event between sentences. If set, exits early so
+            the inference_lock is released promptly for the interrupting user speech.
+
+            Returns:
+                Number of sentences played to speaker.
+            """
             sentences_played = 0
             try:
-                for sentence in llm_service.generate_stream(user_text):
+                for sentence in llm_service.generate_stream(user_text, session_history):
+                    # Check interrupt flag before each TTS call.
+                    # The flag is set by the VAD loop when the user speaks.
+                    if interrupt_event.is_set():
+                        logger.info("TTS stream interrupted by user speech — stopping early.")
+                        # Drain the ring buffer so stale TTS audio stops playing immediately.
+                        # The Rust callback will output silence until the buffer is empty.
+                        audio_service.clear_buffer()
+                        break
                     if not sentence.strip():
                         continue
                     maya_full_response.append(sentence)
 
-                    # TTS synthesis (CPU — no VRAM interaction)
-                    audio_chunk = tts_service.synthesize(sentence)
+                    # TTS synthesis — CPU only, no VRAM interaction.
+                    # voice is captured from _handle_speech_end's parameter
+                    # at speech-end time, so mid-sentence voice changes are
+                    # deferred to the next utterance (expected behaviour).
+                    audio_chunk = tts_service.synthesize(sentence, voice=voice)
 
                     if audio_chunk.size > 0:
-                        # Pass 24kHz audio to Rust; it resamples to device rate
+                        # Pass 24 kHz audio to Rust; it resamples to device rate
                         audio_service.write_audio_chunk(
                             audio_chunk,
                             input_rate=tts_service.sample_rate,
@@ -287,17 +457,19 @@ async def _handle_speech_end(
                 logger.error("LLM stream error: %s", exc)
             except AudioPipelineError as exc:
                 logger.error("TTS error: %s", exc)
-            except Exception as exc:
-                logger.exception("Unexpected error in stream_and_play")
+            except Exception:
+                logger.exception("Unexpected error in _stream_and_play")
 
             return sentences_played
 
+        await _send_json(ws, {"type": "status", "msg": "Speaking..."})
         sentences_played = await loop.run_in_executor(_executor, _stream_and_play)
 
-        # Send full Maya response as a single transcript frame after completion.
-        # We collect all sentences then send once to avoid spamming the WS.
         if maya_full_response:
             full_text = " ".join(maya_full_response)
+            # Add assistant turn to session history (may be partial if interrupted)
+            session_history.append({"role": "assistant", "content": full_text})
+            _trim_history(session_history, settings.llm.max_history_turns)
             await _send_json(ws, {"type": "transcript", "role": "maya", "text": full_text})
             logger.info("Maya responded (%d sentence(s)): '%s'", sentences_played, full_text[:80])
         else:
@@ -315,26 +487,65 @@ async def _handle_speech_end(
 async def websocket_endpoint(websocket: WebSocket):
     """Main WebSocket handler. One coroutine per connected client.
 
-    State is fully per-session (no shared mutable state between clients).
+    All session state is local to this function — no shared mutable state
+    between clients except the global inference_lock (which serialises GPU use)
+    and _active_connections (IP rate limiter, event-loop-safe dict).
+
+    Security:
+      - Per-IP connection limit (MAX_CONNECTIONS_PER_IP).
+      - Binary frame size cap (MAX_BINARY_FRAME_BYTES).
+      - Text frame size cap (MAX_TEXT_FRAME_BYTES) + JSON schema validation.
+      - User text sanitised via _sanitize_user_text() before LLM injection.
     """
     await websocket.accept()
+    client_ip = websocket.client.host if websocket.client else "unknown"
     logger.info("WebSocket connected: %s", websocket.client)
+
+    # Per-IP connection rate limit — reject before incrementing the counter.
+    # The counter is decremented in the finally block below.
+    current_count = _active_connections.get(client_ip, 0)
+    if current_count >= MAX_CONNECTIONS_PER_IP:
+        logger.warning("Rate limit: too many connections from %s — rejecting.", client_ip)
+        await _send_json(websocket, {"type": "error", "msg": "Too many connections from your IP."})
+        await websocket.close(code=1008)
+        return
+    _active_connections[client_ip] = current_count + 1
+
     await _send_json(websocket, {"type": "status", "msg": "Connected. Listening..."})
 
     # Per-session state
     speech_buffer: list[np.ndarray] = []
     is_speaking: bool = False
 
-    # Per-session VAD (stateful model — must not be shared between clients)
-    try:
-        vad = vad_engine_factory()
-    except Exception as exc:
-        logger.error("VAD init failed: %s", exc)
-        await _send_json(websocket, {"type": "error", "msg": "VAD init failed. Please refresh."})
-        await websocket.close()
-        return
+    # Conversation history — owned here, passed into _handle_speech_end each call.
+    # Starting empty means each new WebSocket connection gets a fresh conversation.
+    session_history: list[dict[str, str]] = []
+
+    # Active TTS voice for this session — updated by "set_voice" control frames.
+    # Captured by value when creating _handle_speech_end tasks, so voice changes
+    # take effect on the next utterance (not mid-stream).
+    session_voice: str = settings.tts.voice
+
+    # Interrupt support:
+    #   interrupt_event — threading.Event signalled when the user speaks during playback.
+    #                     _stream_and_play checks this flag between sentences.
+    #   pending_interrupt_task — the most recently created _handle_speech_end task
+    #                            that's waiting on inference_lock. Cancelled if a newer
+    #                            speech end arrives (last utterance wins).
+    interrupt_event = threading.Event()
+    pending_interrupt_task: asyncio.Task | None = None
 
     try:
+        # Per-session VAD init is inside try so the finally always decrements
+        # _active_connections regardless of how the function exits.
+        try:
+            vad = vad_engine_factory(threshold=settings.vad.threshold)
+        except Exception as exc:
+            logger.error("VAD init failed: %s", exc)
+            await _send_json(websocket, {"type": "error", "msg": "VAD init failed. Please refresh."})
+            await websocket.close()
+            return  # finally still runs — counter is decremented
+
         while True:
             # ----------------------------------------------------------
             # 1. Receive the next message from the browser.
@@ -344,10 +555,51 @@ async def websocket_endpoint(websocket: WebSocket):
             message = await websocket.receive()
 
             if "bytes" in message and message["bytes"]:
+                raw = message["bytes"]
+                # Reject oversized binary frames before touching numpy.
+                # Normal mic chunk: 512 samples × 4 bytes = 2,048 bytes.
+                if len(raw) > MAX_BINARY_FRAME_BYTES:
+                    logger.warning(
+                        "Oversized binary frame (%d bytes) from %s — dropped.",
+                        len(raw), websocket.client,
+                    )
+                    continue
                 # .copy() ensures we own this buffer (WebSocket may reuse it)
-                audio_chunk = np.frombuffer(message["bytes"], dtype=np.float32).copy()
+                audio_chunk = np.frombuffer(raw, dtype=np.float32).copy()
+
             elif "text" in message and message["text"]:
-                logger.debug("Received text frame: %s", message["text"][:120])
+                raw_text = message["text"]
+                # Reject oversized text frames
+                if len(raw_text) > MAX_TEXT_FRAME_BYTES:
+                    logger.warning(
+                        "Oversized text frame (%d chars) from %s — dropped.",
+                        len(raw_text), websocket.client,
+                    )
+                    continue
+                # Validate JSON schema: must be a dict with a "type" field
+                try:
+                    ctrl = json.loads(raw_text)
+                    if not isinstance(ctrl, dict) or "type" not in ctrl:
+                        raise ValueError("Expected JSON object with 'type' key")
+                    logger.debug("Control frame: type=%s", ctrl.get("type"))
+
+                    # Handle set_voice — lets the UI switch Kokoro persona mid-session.
+                    # Voice change takes effect on the next utterance (not mid-stream).
+                    if ctrl.get("type") == "control" and ctrl.get("action") == "set_voice":
+                        new_voice = str(ctrl.get("voice", ""))
+                        if new_voice in settings.tts.available_voices:
+                            session_voice = new_voice
+                            logger.info("Session voice changed to: %s", new_voice)
+                        else:
+                            logger.warning(
+                                "Unrecognised voice '%s' from %s — ignoring.",
+                                new_voice, websocket.client,
+                            )
+
+                except (json.JSONDecodeError, ValueError) as exc:
+                    logger.warning(
+                        "Malformed control frame from %s: %s", websocket.client, exc
+                    )
                 continue
             else:
                 continue
@@ -367,6 +619,12 @@ async def websocket_endpoint(websocket: WebSocket):
             speech_status = vad.process_chunk(audio_chunk)
 
             if speech_status and "start" in speech_status:
+                if inference_lock.locked():
+                    # User is interrupting Maya — signal the running pipeline to
+                    # exit _stream_and_play early. We still buffer the new speech
+                    # so it can be processed once the lock is released.
+                    interrupt_event.set()
+                    logger.info("VAD: user interrupted Maya — signalling pipeline stop.")
                 logger.info("VAD: speech start detected.")
                 is_speaking = True
                 speech_buffer = [audio_chunk]
@@ -377,8 +635,23 @@ async def websocket_endpoint(websocket: WebSocket):
                 captured_buffer = speech_buffer.copy()
                 speech_buffer = []
 
-                # Run the full pipeline asynchronously (does not block VAD loop)
-                asyncio.create_task(_handle_speech_end(websocket, captured_buffer))
+                # Cancel any stale interrupt task still waiting on the lock.
+                # Last speech end always wins — discard earlier intermediate utterances.
+                if pending_interrupt_task is not None and not pending_interrupt_task.done():
+                    pending_interrupt_task.cancel()
+                    logger.debug("VAD: cancelled stale pending interrupt task.")
+                    pending_interrupt_task = None
+
+                task = asyncio.create_task(
+                    _handle_speech_end(
+                        websocket, captured_buffer, session_history, interrupt_event,
+                        session_voice,
+                    )
+                )
+                # Track tasks created while lock is held — they may need cancellation
+                # if the user speaks again before this one gets to run.
+                if inference_lock.locked():
+                    pending_interrupt_task = task
 
             elif is_speaking:
                 speech_buffer.append(audio_chunk)
@@ -392,7 +665,19 @@ async def websocket_endpoint(websocket: WebSocket):
                     is_speaking = False
                     captured_buffer = speech_buffer.copy()
                     speech_buffer = []
-                    asyncio.create_task(_handle_speech_end(websocket, captured_buffer))
+
+                    if pending_interrupt_task is not None and not pending_interrupt_task.done():
+                        pending_interrupt_task.cancel()
+                        pending_interrupt_task = None
+
+                    task = asyncio.create_task(
+                        _handle_speech_end(
+                            websocket, captured_buffer, session_history, interrupt_event,
+                            session_voice,
+                        )
+                    )
+                    if inference_lock.locked():
+                        pending_interrupt_task = task
 
     except WebSocketDisconnect:
         logger.info("WebSocket disconnected: %s", websocket.client)
@@ -400,6 +685,15 @@ async def websocket_endpoint(websocket: WebSocket):
         logger.exception("Unexpected WebSocket session error for %s", websocket.client)
         await _send_json(websocket, {"type": "error", "msg": "Server error. Please reconnect."})
     finally:
+        # Decrement IP connection counter — always runs, even on early return from VAD init
+        count = _active_connections.get(client_ip, 1)
+        if count <= 1:
+            _active_connections.pop(client_ip, None)
+        else:
+            _active_connections[client_ip] = count - 1
+        # Cancel any pending interrupt task to avoid it running after disconnect
+        if pending_interrupt_task is not None and not pending_interrupt_task.done():
+            pending_interrupt_task.cancel()
         try:
             await websocket.close()
         except Exception:

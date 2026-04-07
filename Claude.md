@@ -633,6 +633,18 @@ Python: 3.10+ (currently 3.14 in system, but .venv may differ)
 | 2026-03-30 | Sequential GPU loading (STT ↔ LLM) | Avoids VRAM contention; both get full GPU when active |
 | 2026-03-30 | Resampling in Rust (rubato), not Python | Lower latency, runs in audio thread, zero Python GIL contention |
 | 2026-03-30 | Keep TailwindCSS 4 for UI | User preference; UI work deferred |
+| 2026-04-04 | Move conversation history out of LLMService into per-WS-session state | LLMService was a shared singleton — two clients would clobber each other's history |
+| 2026-04-04 | Interrupt via threading.Event + asyncio.Task cancellation | Sets interrupt_event → _stream_and_play exits after current sentence; stale queued tasks cancelled so only last utterance wins |
+| 2026-04-04 | MIN_TTS_CHARS=20 in generate_stream | Prevents single-word TTS calls (e.g. "Hmm.") that produce audible gaps; fragments merged until ≥20 chars |
+| 2026-04-04 | LLM pre-warm not implemented — VRAM constraint | STT(500MB)+LLM(4.83GB) leaves only ~670MB headroom at startup; unsafe to pre-load both. LLM stays warm on turns 2+ naturally |
+| 2026-04-04 | Interrupt visual: local orb snap before backend confirms | volume>0.18 while Speaking → orbState='listening' immediately; no WS round-trip needed for visual feedback |
+| 2026-04-04 | Word reveal: staggered CSS animation-delay per word span | Pure CSS, no timers; existing messages don't re-animate because React keys on stable message id (not array index) |
+| 2026-04-04 | End-of-response chime: new AudioContext per chime, closed after playback | Avoids managing suspended context state; 528Hz sine, 0.65s decay, amplitude 0.06 (unobtrusive) |
+| 2026-04-04 | PTT mode: refs not state for worklet callback | pttHeldRef/isPTTModeRef prevent stale closure capture in onmessage handler; mirror state drives UI |
+| 2026-04-05 | Voice persona: voice param on synthesize(), not per-session TTSService | All Kokoro voices are in voices-v1.0.bin; no model reload needed; voice= kwarg threads choice through without new service instance |
+| 2026-04-05 | Voice captured at speech-end time, not stream-time | session_voice passed by value into _handle_speech_end task; mid-utterance changes deferred to next turn — prevents partial-voice TTS output |
+| 2026-04-05 | Mood detection: client-side keyword matching, not LLM inference | Avoids extra GPU inference cost; good enough for ambient UX; classifies on last 3 user messages to weight recency |
+| 2026-04-05 | Session recap: computed before messages cleared in toggleSession | exchangeCount + durationMs captured from live state before setMessages([]) fires; shown as card above transcript area |
 
 ---
 

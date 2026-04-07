@@ -5,8 +5,11 @@ REM Usage: Double-click or run from project root:
 REM   start_maya.bat
 REM
 REM Starts:
-REM   1. FastAPI backend (uvicorn via python -m)
+REM   1. FastAPI backend (uvicorn via python src/main.py)
 REM   2. React frontend (Vite dev server)
+REM
+REM The frontend launch is gated on the backend /health endpoint returning
+REM HTTP 200 (max 30s wait), so Vite never opens before the WS is ready.
 
 setlocal
 
@@ -20,10 +23,26 @@ echo ============================================================
 
 REM --- Backend ---
 echo [1/2] Starting Maya Core (FastAPI + uvicorn)...
-start "Maya Backend" cmd /k "cd /d %PROJECT_ROOT%maya_core && python src\main.py"
+start "Maya Backend" cmd /k "cd /d %PROJECT_ROOT% && call .venv\Scripts\activate.bat && cd maya_core && python src\main.py"
 
-REM --- Wait a moment for the backend to bind its port ---
-timeout /t 2 /nobreak >nul
+REM --- Poll GET /health until the backend is ready (max 30 attempts, 1s apart) ---
+echo Waiting for backend to be ready...
+set /a _tries=0
+:_poll_health
+<nul set /p =.
+timeout /t 1 /nobreak >nul
+curl -s -f http://localhost:8000/health >nul 2>&1
+if not errorlevel 1 goto _backend_ready
+set /a _tries+=1
+if %_tries% GEQ 30 (
+    echo.
+    echo   WARNING: Backend did not respond after 30s. Starting frontend anyway.
+    goto _backend_ready
+)
+goto _poll_health
+:_backend_ready
+echo.
+echo   Backend ready.
 
 REM --- Frontend ---
 echo [2/2] Starting Maya UI (Vite dev server)...

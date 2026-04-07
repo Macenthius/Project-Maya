@@ -15,10 +15,21 @@
  *
  * Zero-copy path: write_numpy() accepts a PyReadonlyArray1<f32> directly,
  *   reading from Python's numpy buffer without .tolist() conversion.
+ *   Note: rubato still requires an owned Vec<f32> internally, so a single
+ *   copy occurs at the Rust boundary (not multiple Python list allocations).
  *
  * Resampler state: cached inside AudioEngine after first call.
  *   Ratio is constant (always 24000 → device_rate), so we build it once.
+ *
+ * Interrupt / buffer-clear:
+ *   clear_buffer() sets an Arc<AtomicBool> mute flag shared with the cpal
+ *   callback. The callback drains remaining samples (popping but outputting
+ *   silence) until the ring buffer is empty, then clears the flag. This
+ *   ensures stale TTS audio stops playing immediately when the user interrupts.
  */
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use numpy::PyReadonlyArray1;
@@ -31,6 +42,10 @@ use rubato::{Resampler, SincFixedIn, SincInterpolationParameters, SincInterpolat
 /// Manages a single output (speaker) stream backed by a lock-free ring buffer.
 /// Python feeds audio via write_resampled() or write_numpy(); the cpal callback
 /// drains the ring buffer to the speaker hardware in real time.
+///
+/// Interrupt support: clear_buffer() sets a mute flag. The cpal callback
+/// drains the ring buffer silently until empty, then clears the flag automatically.
+/// This prevents stale TTS audio from playing after the user interrupts Maya.
 #[pyclass(unsendable)]
 struct AudioEngine {
     output_producer: Option<HeapProducer<f32>>,
@@ -42,6 +57,9 @@ struct AudioEngine {
     resampler: Option<SincFixedIn<f32>>,
     /// The input_rate the cached resampler was built for.
     resampler_input_rate: u32,
+    /// Shared mute flag between Python (clear_buffer) and the cpal audio thread.
+    /// When set: callback drains ring buffer silently, clears flag when empty.
+    mute_flag: Arc<AtomicBool>,
 }
 
 #[pymethods]
@@ -55,6 +73,7 @@ impl AudioEngine {
             running: false,
             resampler: None,
             resampler_input_rate: 0,
+            mute_flag: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -101,18 +120,38 @@ impl AudioEngine {
         let err_fn = |err| eprintln!("[maya_audio] Stream error: {}", err);
         let channels = output_config.channels as usize;
 
+        // Clone the mute flag for use in the callback (the callback owns this clone).
+        let mute_flag_cb = Arc::clone(&self.mute_flag);
+
         // cpal callback: runs in high-priority audio thread.
         // Drains ring buffer on demand. Outputs silence (0.0) if buffer empty.
+        // Interrupt handling: if mute_flag is set, pops samples but outputs silence,
+        // draining stale TTS audio. Clears the flag once the buffer is fully drained.
         let output_stream = output_device
             .build_output_stream(
                 &output_config,
                 move |data: &mut [f32], _: &cpal::OutputCallbackInfo| {
+                    let muted = mute_flag_cb.load(Ordering::Acquire);
+                    let mut all_pops_empty = true;
+
                     for frame in data.chunks_mut(channels) {
-                        // Mono→Stereo: duplicate the same sample across all channels
-                        let value = consumer.pop().unwrap_or(0.0);
+                        // Mono→multi-channel: duplicate the same sample across all channels
+                        let sample_value = match consumer.pop() {
+                            Some(v) => {
+                                all_pops_empty = false;
+                                if muted { 0.0 } else { v }
+                            }
+                            None => 0.0,
+                        };
                         for sample in frame.iter_mut() {
-                            *sample = value;
+                            *sample = sample_value;
                         }
+                    }
+
+                    // Auto-clear mute once the ring buffer is fully drained.
+                    // all_pops_empty means every pop() returned None → no stale audio remains.
+                    if muted && all_pops_empty {
+                        mute_flag_cb.store(false, Ordering::Release);
                     }
                 },
                 err_fn,
@@ -151,18 +190,28 @@ impl AudioEngine {
             return Ok(0);
         }
 
-        let Some(producer) = &mut self.output_producer else {
+        if self.output_producer.is_none() {
             return Ok(0); // Not started yet; silently discard
-        };
+        }
 
         // If input rate matches device rate, skip resampling (rare but possible)
         if input_rate == self.device_sample_rate {
+            let producer = self.output_producer.as_mut().unwrap();
             let written = producer.push_slice(&data);
+            if written < data.len() {
+                eprintln!(
+                    "[maya_audio] WARNING: ring buffer full — {} sample(s) dropped (pass-through path).",
+                    data.len() - written
+                );
+            }
             return Ok(written);
         }
 
         // Build or reuse the resampler
-        let resampler = self.get_or_build_resampler(input_rate)?;
+        self.ensure_resampler(input_rate)?;
+
+        let producer = self.output_producer.as_mut().unwrap();
+        let resampler = self.resampler.as_mut().unwrap();
 
         // rubato SincFixedIn requires chunked input of exactly chunk_size samples.
         // chunk_size is determined at resampler construction time.
@@ -180,6 +229,12 @@ impl AudioEngine {
                 Ok(output_frames) => {
                     // output_frames[0] = channel 0 output
                     let written = producer.push_slice(&output_frames[0]);
+                    if written < output_frames[0].len() {
+                        eprintln!(
+                            "[maya_audio] WARNING: ring buffer full — {} sample(s) dropped (resampled path).",
+                            output_frames[0].len() - written
+                        );
+                    }
                     output_samples += written;
                 }
                 Err(e) => {
@@ -203,6 +258,12 @@ impl AudioEngine {
                     .ceil() as usize;
                 let valid_out = valid_out.min(output_frames[0].len());
                 let written = producer.push_slice(&output_frames[0][..valid_out]);
+                if written < valid_out {
+                    eprintln!(
+                        "[maya_audio] WARNING: ring buffer full — {} sample(s) dropped (remainder path).",
+                        valid_out - written
+                    );
+                }
                 output_samples += written;
             }
         }
@@ -212,28 +273,42 @@ impl AudioEngine {
 
     /// Write a numpy float32 array to the ring buffer with resampling.
     ///
-    /// Zero-copy path: reads directly from the numpy array's memory buffer
-    /// without converting to a Python list (.tolist() eliminated).
+    /// Avoids Python list conversion overhead: reads directly from the numpy
+    /// array's memory buffer without .tolist(). A single Vec<f32> copy still
+    /// occurs at the Rust boundary (required by rubato's chunked API).
     ///
     /// Args:
     ///   data: PyReadonlyArray1<f32> — numpy array at input_rate Hz.
     ///   input_rate: Source sample rate (e.g. 24000).
     fn write_numpy(
         &mut self,
-        py: Python<'_>,
+        _py: Python<'_>,
         data: PyReadonlyArray1<f32>,
         input_rate: u32,
     ) -> PyResult<usize> {
-        // Zero-copy: get a Rust slice view into the numpy array's memory
+        // Get a Rust slice view into the numpy array's memory (GIL proven by _py token)
         let slice = data.as_slice().map_err(|e| {
             pyo3::exceptions::PyValueError::new_err(format!(
                 "Cannot get contiguous slice from numpy array: {}", e
             ))
         })?;
 
-        // Delegate to write_resampled (copies the slice into a Vec for rubato)
-        // Future optimisation: implement rubato directly on the slice reference
+        // Copy slice into Vec for rubato (one allocation vs N Python list objects)
         self.write_resampled(slice.to_vec(), input_rate)
+    }
+
+    /// Mute the output and drain the ring buffer silently.
+    ///
+    /// Sets the mute flag shared with the cpal audio callback. The callback
+    /// will pop and discard all buffered samples (outputting silence) until
+    /// the ring buffer is empty, then clear the flag automatically.
+    ///
+    /// Call this when the user interrupts Maya to prevent stale TTS audio
+    /// from continuing to play after the pipeline has stopped generating.
+    fn clear_buffer(&self) -> PyResult<()> {
+        self.mute_flag.store(true, Ordering::Release);
+        println!("[maya_audio] Buffer muted — draining stale audio on interrupt.");
+        Ok(())
     }
 
     /// Write raw float32 samples directly (no resampling). For debugging only.
@@ -241,6 +316,12 @@ impl AudioEngine {
     fn write(&mut self, data: Vec<f32>) -> PyResult<usize> {
         if let Some(producer) = &mut self.output_producer {
             let written = producer.push_slice(&data);
+            if written < data.len() {
+                eprintln!(
+                    "[maya_audio] WARNING: ring buffer full — {} sample(s) dropped (raw write path).",
+                    data.len() - written
+                );
+            }
             Ok(written)
         } else {
             Ok(0)
@@ -255,6 +336,8 @@ impl AudioEngine {
 
     /// Stops the output stream and releases hardware resources.
     fn stop(&mut self) -> PyResult<()> {
+        // Clear mute flag before stopping so it's in a clean state if restarted
+        self.mute_flag.store(false, Ordering::Release);
         self.output_stream = None;
         self.output_producer = None;
         self.resampler = None;
@@ -265,32 +348,38 @@ impl AudioEngine {
 }
 
 impl AudioEngine {
-    /// Build or return the cached SincFixedIn resampler for the given input_rate.
+    /// Ensure the cached SincFixedIn resampler is built for the given input_rate.
     ///
     /// Resampler is rebuilt if input_rate changes (should not happen in practice —
     /// Kokoro always outputs 24kHz).
-    fn get_or_build_resampler(&mut self, input_rate: u32) -> PyResult<&mut SincFixedIn<f32>> {
+    ///
+    /// Quality parameters chosen for real-time voice streaming:
+    ///   sinc_len=64 / oversampling_factor=128 — excellent quality for speech at
+    ///   ~75% less compute than sinc_len=256. The difference is inaudible on voice.
+    ///   max_resample_ratio_relative=1.05 — minimal flexibility; ratio is fixed
+    ///   (24kHz → device_rate) so a large range wastes memory.
+    fn ensure_resampler(&mut self, input_rate: u32) -> PyResult<()> {
         if self.resampler.is_none() || self.resampler_input_rate != input_rate {
             let ratio = self.device_sample_rate as f64 / input_rate as f64;
 
-            // SincInterpolationParameters:
-            //   sinc_len=256, f_cutoff=0.95, interpolation=Cubic
-            //   oversampling_factor=256 — controls anti-aliasing quality
+            // sinc_len=64, oversampling_factor=128: real-time-optimised for voice.
+            // Provides excellent quality at ~75% less compute than sinc_len=256.
             let params = SincInterpolationParameters {
-                sinc_len: 256,
+                sinc_len: 64,
                 f_cutoff: 0.95,
                 interpolation: SincInterpolationType::Cubic,
-                oversampling_factor: 256,
+                oversampling_factor: 128,
                 window: WindowFunction::BlackmanHarris2,
             };
 
             // chunk_size=1024: processes 1024 input samples per call (~42ms at 24kHz)
+            // max_resample_ratio_relative=1.05: minimal range, ratio is fixed
             let resampler = SincFixedIn::<f32>::new(
                 ratio,
-                2.0,   // max_resample_ratio_relative (allows ±2× dynamic adjustment)
+                1.05, // max_resample_ratio_relative — tight bound for fixed 24kHz→device_rate
                 params,
-                1024,  // chunk_size — input frames per process() call
-                1,     // channels (mono)
+                1024, // chunk_size — input frames per process() call
+                1,    // channels (mono)
             )
             .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(format!(
                 "Failed to build resampler ({} → {} Hz): {}", input_rate, self.device_sample_rate, e
@@ -304,7 +393,7 @@ impl AudioEngine {
             self.resampler = Some(resampler);
             self.resampler_input_rate = input_rate;
         }
-        Ok(self.resampler.as_mut().unwrap())
+        Ok(())
     }
 }
 

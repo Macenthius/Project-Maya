@@ -18,9 +18,6 @@ llama-cpp-python>=0.2.90
 # Model files must be downloaded separately via download_model.py
 kokoro-onnx>=0.4.0
 
-# ── Audio I/O ────────────────────────────────────────────────────────────────
-soundfile>=0.12.1        # WAV read/write (STT temp files)
-
 # ── FastAPI backend ──────────────────────────────────────────────────────────
 fastapi>=0.109.0
 uvicorn[standard]>=0.27.0

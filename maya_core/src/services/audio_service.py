@@ -46,6 +46,8 @@ class AudioEngine(Protocol):
     def start(self) -> None: ...
     def stop(self) -> None: ...
     def write_resampled(self, data: list[float], input_rate: int) -> int: ...
+    def write_numpy(self, data: np.ndarray, input_rate: int) -> int: ...
+    def clear_buffer(self) -> None: ...
     def device_sample_rate(self) -> int: ...
 
 
@@ -85,6 +87,23 @@ class AudioService:
         self._engine.stop()
         self._running = False
         logger.info("AudioService stopped.")
+
+    def clear_buffer(self) -> None:
+        """Mute and drain the audio ring buffer immediately.
+
+        Sets the mute flag in the Rust engine. The cpal callback will drain
+        all buffered samples silently (outputting zeros) until the ring buffer
+        is empty, then clear the flag automatically.
+
+        Call this when the user interrupts Maya to stop stale TTS audio from
+        continuing to play after the pipeline has halted new generation.
+        """
+        if not self._running:
+            return
+        try:
+            self._engine.clear_buffer()
+        except Exception as exc:
+            logger.error("Error clearing audio buffer: %s", exc)
 
     def write_audio_chunk(self, data: np.ndarray, input_rate: int = _KOKORO_SAMPLE_RATE) -> None:
         """Write a float32 numpy array to the speaker. Rust resamples internally.
@@ -143,6 +162,9 @@ class MockAudioEngine:
 
     def write_numpy(self, data: np.ndarray, input_rate: int) -> int:
         return data.size
+
+    def clear_buffer(self) -> None:
+        pass  # No buffer to clear in the mock
 
     def device_sample_rate(self) -> int:
         # Return a sensible default for tests

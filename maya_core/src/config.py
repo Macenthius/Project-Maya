@@ -8,7 +8,6 @@ Never hardcode paths, ports, or model names in service files.
 """
 
 import os
-from typing import Optional
 
 from pydantic import BaseModel
 
@@ -34,6 +33,21 @@ class AudioConfig(BaseModel):
     chunk_size: int = 512
 
 
+class VADConfig(BaseModel):
+    """Silero VAD configuration.
+
+    threshold: Speech probability threshold in [0, 1].
+      0.5 = default, good for quiet home environments.
+      0.6–0.7 = noisier spaces (office, open-plan).
+      0.3–0.4 = soft-spoken users or distant microphone.
+    min_speech_duration_ms: Utterances shorter than this are discarded.
+      300ms filters coughs, clicks, and speaker bleed-through.
+    """
+
+    threshold: float = float(os.environ.get("MAYA_VAD_THRESHOLD", "0.5"))
+    min_speech_duration_ms: int = int(os.environ.get("MAYA_VAD_MIN_MS", "300"))
+
+
 class STTConfig(BaseModel):
     """faster-whisper Speech-to-Text configuration.
 
@@ -52,8 +66,9 @@ class STTConfig(BaseModel):
 class LLMConfig(BaseModel):
     """Qwen 2.5 7B (Q4_K_M GGUF) configuration via llama-cpp-python.
 
-    VRAM: ~4.5 GB (all layers GPU, n_ctx=4096)
-    Assumes STT model has been unloaded first (sequential GPU protocol).
+    VRAM: ~4.83 GB peak (weights ~4.3 GB + KV cache ~0.18 GB + CUDA ~0.35 GB,
+          n_ctx=2048). Leaves ~1.17 GB headroom on the RTX 4050 6 GB.
+    STT is guaranteed unloaded before LLM inference (see main.py VRAM protocol).
     """
 
     # Path to the downloaded .gguf file
@@ -63,8 +78,11 @@ class LLMConfig(BaseModel):
     )
     # GPU layers: 99 = offload everything; capped by available VRAM
     n_gpu_layers: int = int(os.environ.get("MAYA_LLM_GPU_LAYERS", "99"))
-    # Context window: 4096 tokens ≈ ~3000 words of conversation history
-    n_ctx: int = int(os.environ.get("MAYA_LLM_CTX", "4096"))
+    # Context window: 2048 tokens — reduced from 4096 to keep VRAM safe.
+    # Math: Q4_K_M weights (~4.3 GB) + KV cache at 2048 (~0.18 GB) +
+    #       CUDA overhead (~0.35 GB) = ~4.83 GB — leaves ~1.17 GB headroom
+    #       on the RTX 4050 6 GB, enough for STT coexistence during load.
+    n_ctx: int = int(os.environ.get("MAYA_LLM_CTX", "2048"))
     # Max tokens per Maya response — keep responses concise
     max_tokens: int = int(os.environ.get("MAYA_LLM_MAX_TOKENS", "200"))
     temperature: float = float(os.environ.get("MAYA_LLM_TEMP", "0.75"))
@@ -94,12 +112,23 @@ class TTSConfig(BaseModel):
     # Speed 1.0 = natural pace; slightly below can feel more thoughtful
     speed: float = float(os.environ.get("MAYA_TTS_SPEED", "0.95"))
     lang: str = "en-us"
+    # Voices the user can select at runtime via the UI voice selector.
+    # All are valid Kokoro-onnx v1.0 presets loaded from the single voices-v1.0.bin file.
+    available_voices: list[str] = [
+        v.strip()
+        for v in os.environ.get(
+            "MAYA_TTS_AVAILABLE_VOICES",
+            "af_bella,af_sarah,am_adam,bf_emma",
+        ).split(",")
+        if v.strip()
+    ]
 
 
 class AppConfig(BaseModel):
     """Top-level application configuration."""
 
     audio: AudioConfig = AudioConfig()
+    vad: VADConfig = VADConfig()
     stt: STTConfig = STTConfig()
     llm: LLMConfig = LLMConfig()
     tts: TTSConfig = TTSConfig()
@@ -107,6 +136,18 @@ class AppConfig(BaseModel):
     host: str = os.environ.get("MAYA_HOST", "0.0.0.0")
     # Log level: DEBUG for development, INFO for production
     log_level: str = os.environ.get("MAYA_LOG_LEVEL", "INFO")
+
+    # CORS — comma-separated list of allowed origins.
+    # Override via MAYA_ALLOWED_ORIGINS env var for staging/production deployments.
+    # Default: Vite dev server ports on localhost only.
+    allowed_origins: list[str] = [
+        o.strip()
+        for o in os.environ.get(
+            "MAYA_ALLOWED_ORIGINS",
+            "http://localhost:5173,http://localhost:3000,http://127.0.0.1:5173",
+        ).split(",")
+        if o.strip()
+    ]
 
 
 # Singleton settings object — import this everywhere
