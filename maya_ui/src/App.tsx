@@ -2,7 +2,7 @@ import { useState, useRef, useEffect } from 'react'
 import './index.css'
 
 /**
- * App.tsx — Maya frontend entry point (Phase 10: Conversation intelligence).
+ * App.tsx — Maya frontend (Phase 11: Sesame-style call UI)
  *
  * Audio Architecture:
  *   getUserMedia (browser mic) → AudioContext @ 16kHz → AudioWorklet (mic-processor.js)
@@ -10,43 +10,30 @@ import './index.css'
  *
  * WebSocket message protocol:
  *   SEND binary:  ArrayBuffer     — 512-sample Float32 PCM chunk from mic
- *   SEND text:    {"type": "control", "action": "set_voice", "voice": "af_bella"}
  *   RECEIVE: { type: "viz",        vol: number }
  *            { type: "status",     msg: string }
  *            { type: "transcript", role: "user"|"maya", text: string }
  *            { type: "error",      msg: string }
- *
- * Phase 9 additions (recap):
- *   - Interrupt visual, word reveal, end-of-response chime, push-to-talk.
- *
- * Phase 10 additions:
- *   - Voice persona selector: UI cycles through 4 Kokoro voices; sends set_voice control frame.
- *   - Mood indicator: keyword-based affect detection on recent user messages; ambient label.
- *   - Session recap: duration + exchange count card shown when session ends.
  */
 
 const WS_URL = import.meta.env.VITE_WS_URL ?? 'ws://localhost:8000/ws'
 
 // ---------------------------------------------------------------------------
-// Voice personas — must match settings.tts.available_voices on the backend.
-// All are valid Kokoro-onnx v1.0 presets; no model reload required.
+// Greetings — one is picked at random when the page loads.
 // ---------------------------------------------------------------------------
-const VOICE_OPTIONS: { id: string; label: string }[] = [
-  { id: 'af_bella', label: 'Bella' },
-  { id: 'af_sarah', label: 'Sarah' },
-  { id: 'am_adam',  label: 'Adam'  },
-  { id: 'bf_emma',  label: 'Emma'  },
+const GREETINGS = [
+  "Hey there! Tap the orb whenever you're ready.",
+  "Hello! I'm here whenever you feel like talking.",
+  "Hi! Take your time — tap to start when you're ready.",
+  "Good to see you. I'm here whenever you need me.",
+  "Hey! I'm Maya. Tap the orb to begin.",
+  "Hello there. Whenever you're ready, just tap.",
+  "Hi there! I'm listening whenever you want to begin.",
+  "Good to have you here. Tap when you're ready to chat.",
 ]
 
-// ---------------------------------------------------------------------------
-// Mood detection — keyword-based affect classifier.
-// Categories derived from common therapeutic conversation patterns.
-// ---------------------------------------------------------------------------
-const MOOD_KEYWORDS: Record<string, string[]> = {
-  anxious:    ['anxious', 'anxiety', 'worry', 'worried', 'stress', 'stressed', 'nervous', 'panic', 'scared', 'overwhelm'],
-  sad:        ['sad', 'cry', 'crying', 'lonely', 'depressed', 'depression', 'hopeless', 'empty', 'hurt', 'lost', 'miss', 'missing'],
-  frustrated: ['frustrated', 'frustration', 'angry', 'anger', 'upset', 'annoyed', 'stuck', 'useless'],
-  hopeful:    ['hope', 'hopeful', 'better', 'improving', 'grateful', 'thankful', 'happy', 'good', 'progress', 'proud'],
+function pickGreeting(): string {
+  return GREETINGS[Math.floor(Math.random() * GREETINGS.length)]
 }
 
 interface Message {
@@ -55,60 +42,8 @@ interface Message {
   text: string
 }
 
-interface SessionRecap {
-  durationMs: number
-  exchangeCount: number  // number of maya turns (each is one exchange)
-}
-
-// Maps backend status strings to calm, human-readable UI labels.
-function toStatusLabel(status: string, isActive: boolean, micError: string | null): string {
-  if (micError) return 'mic access required'
-  const s = status.toLowerCase()
-  if (s === 'ready' || s === 'deactivating...') return 'tap to begin'
-  if (s.includes('listening')) return 'listening'
-  if (s.includes('transcrib')) return 'understanding...'
-  if (s.includes('thinking')) return 'thinking...'
-  if (s.includes('loading') || s.includes('waking')) return 'waking up...'
-  if (s.includes('speaking')) return 'speaking...'
-  if (s.includes('reconnect')) return 'reconnecting...'
-  if (s.includes('busy')) return 'one moment...'
-  if (s.includes('connect')) return isActive ? 'connected' : 'connecting...'
-  if (s.includes('error')) return 'something went wrong'
-  if (!isActive) return 'tap to begin'
-  return s
-}
-
 /**
- * Detect the dominant emotional tone across the last 3 user messages.
- * Returns null if no strong signal is found (< 1 keyword match across categories).
- */
-function detectMood(messages: Message[]): string | null {
-  const recent = messages.filter(m => m.role === 'user').slice(-3)
-  if (recent.length === 0) return null
-  const text = recent.map(m => m.text.toLowerCase()).join(' ')
-
-  let topMood: string | null = null
-  let topCount = 0
-  for (const [mood, keywords] of Object.entries(MOOD_KEYWORDS)) {
-    const count = keywords.filter(kw => text.includes(kw)).length
-    if (count > topCount) {
-      topCount = count
-      topMood = mood
-    }
-  }
-  return topCount > 0 ? topMood : null
-}
-
-/** Format a millisecond duration as a human-readable string. */
-function formatDuration(ms: number): string {
-  const totalSeconds = Math.floor(ms / 1000)
-  if (totalSeconds < 60) return '< 1 min'
-  const minutes = Math.round(ms / 60_000)
-  return `${minutes} min`
-}
-
-/**
- * Play a brief, soft chime using Web Audio API. No external assets required.
+ * Play a brief, soft chime using Web Audio API.
  * Called when Maya finishes speaking (Speaking → Listening transition).
  */
 function playEndChime(): void {
@@ -119,64 +54,43 @@ function playEndChime(): void {
     osc.connect(gain)
     gain.connect(ctx.destination)
     osc.type = 'sine'
-    osc.frequency.value = 528  // Hz — pleasant mid-range tone
+    osc.frequency.value = 528
     gain.gain.setValueAtTime(0.06, ctx.currentTime)
     gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.65)
     osc.start(ctx.currentTime)
     osc.stop(ctx.currentTime + 0.65)
-    // Close context after playback to avoid accumulating suspended contexts
     setTimeout(() => void ctx.close(), 1000)
   } catch {
-    // Web Audio API unavailable (old browser) — fail silently
+    // Web Audio unavailable — fail silently
   }
 }
 
 function App() {
-  // --- Refs (don't cause re-renders, safe to use in callbacks/closures) ---
+  // --- Refs ---
   const wsRef = useRef<WebSocket | null>(null)
   const reconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const audioContextRef = useRef<AudioContext | null>(null)
   const workletNodeRef = useRef<AudioWorkletNode | null>(null)
   const micStreamRef = useRef<MediaStream | null>(null)
-  // statusRef mirrors the status state — needed so WS closure callbacks
-  // read the current status rather than a stale closure-captured value.
   const statusRef = useRef('Ready')
-  const transcriptEndRef = useRef<HTMLDivElement | null>(null)
-  // Stable ID source for message keys — avoids index-based key instability
   const messageIdRef = useRef(0)
-  // PTT refs — used inside worklet callbacks where state would be stale
-  const isPTTModeRef = useRef(false)
-  const pttHeldRef = useRef(false)
-  // Previous status for chime transition detection
   const prevStatusRef = useRef('Ready')
-  // Session start timestamp — used to compute session duration for recap
-  const sessionStartRef = useRef<number | null>(null)
+  const isMutedRef = useRef(false)
 
-  // --- State (drives UI re-renders) ---
+  // --- State ---
   const [isActive, setIsActive] = useState(false)
   const [status, setStatus] = useState('Ready')
   const [volume, setVolume] = useState(0.0)
   const [micError, setMicError] = useState<string | null>(null)
   const [messages, setMessages] = useState<Message[]>([])
-  const [isPTTMode, setIsPTTMode] = useState(false)
-  const [pttHeld, setPttHeld] = useState(false)
-  // Phase 10 state
-  const [activeVoice, setActiveVoice] = useState('af_bella')
-  const [mood, setMood] = useState<string | null>(null)
-  const [sessionRecap, setSessionRecap] = useState<SessionRecap | null>(null)
+  const [isMuted, setIsMuted] = useState(false)
+  const [greeting] = useState(pickGreeting)
 
-  // Keep statusRef in sync with status state on every render
+  // Keep refs in sync
   useEffect(() => { statusRef.current = status }, [status])
+  useEffect(() => { isMutedRef.current = isMuted }, [isMuted])
 
-  // Keep isPTTModeRef in sync (worklet callback reads this without re-binding)
-  useEffect(() => { isPTTModeRef.current = isPTTMode }, [isPTTMode])
-
-  // Auto-scroll transcript to the latest message
-  useEffect(() => {
-    transcriptEndRef.current?.scrollIntoView({ behavior: 'smooth' })
-  }, [messages])
-
-  // End-of-response chime: play when status transitions Speaking → Listening.
+  // End-of-response chime: Speaking → Listening
   useEffect(() => {
     if (prevStatusRef.current === 'Speaking...' && status === 'Listening...') {
       playEndChime()
@@ -184,72 +98,43 @@ function App() {
     prevStatusRef.current = status
   }, [status])
 
-  // Mood detection: re-classify on each new message.
-  useEffect(() => {
-    setMood(detectMood(messages))
-  }, [messages])
-
-  // Push-to-talk keyboard handlers — active only during a live session.
-  useEffect(() => {
-    if (!isActive) return
-
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.code === 'Space' && isPTTModeRef.current && !e.repeat) {
-        e.preventDefault()
-        pttHeldRef.current = true
-        setPttHeld(true)
-      }
-    }
-    const handleKeyUp = (e: KeyboardEvent) => {
-      if (e.code === 'Space' && isPTTModeRef.current) {
-        e.preventDefault()
-        pttHeldRef.current = false
-        setPttHeld(false)
-        setVolume(0)
-      }
-    }
-
-    window.addEventListener('keydown', handleKeyDown)
-    window.addEventListener('keyup', handleKeyUp)
-    return () => {
-      window.removeEventListener('keydown', handleKeyDown)
-      window.removeEventListener('keyup', handleKeyUp)
-    }
-  }, [isActive])
-
-  // Cleanup WebSocket and AudioContext on component unmount
+  // Cleanup on unmount
   useEffect(() => {
     return () => { cleanupSession() }
   }, [])
 
-  // --- Derived state ---
+  // ---------------------------------------------------------------------------
+  // Derived state
+  // ---------------------------------------------------------------------------
   const isMayaSpeaking = status === 'Speaking...'
   const isThinking = (
     status === 'Thinking...' ||
     status === 'Transcribing...' ||
+    status === 'Understanding...' ||
     status === 'Loading...' ||
-    status === 'Maya is busy, please wait...'
+    status === 'Waking up...'
   )
-  const isListening = isActive && !isThinking && !isMayaSpeaking
+  // User is interrupting: speaking while Maya is speaking
+  const userInterrupting = isMayaSpeaking && volume > 0.15
 
-  // Interrupt detection: user is speaking while Maya is speaking.
-  const userInterrupting = isMayaSpeaking && volume > 0.18
-
-  // In PTT mode, pulse rings only show when spacebar is held.
-  const userIsSpeaking = isListening && volume > 0.1 && (!isPTTMode || pttHeld)
+  // Volume-driven scale: orb reacts to mic input (user) or TTS volume (maya)
+  // For user speech: vol 0–2.0 → scale 1.0–1.12
+  // For maya speech: orb pulses on its own animation, no scale needed
+  const orbVolumeScale = isActive && !isMayaSpeaking && volume > 0.05
+    ? 1.0 + Math.min(volume * 0.06, 0.12)
+    : 1.0
 
   type OrbState = 'idle' | 'listening' | 'thinking' | 'speaking'
   let orbState: OrbState = 'idle'
-  if (userInterrupting) orbState = 'listening'
+  if (!isActive) orbState = 'idle'
+  else if (userInterrupting) orbState = 'listening'
   else if (isMayaSpeaking) orbState = 'speaking'
   else if (isThinking) orbState = 'thinking'
-  else if (isListening) {
-    orbState = (isPTTMode && !pttHeld) ? 'idle' : 'listening'
-  }
+  else orbState = 'listening'
 
-  // -------------------------------------------------------------------------
+  // ---------------------------------------------------------------------------
   // Session teardown
-  // -------------------------------------------------------------------------
+  // ---------------------------------------------------------------------------
   const cleanupSession = () => {
     if (reconnectTimerRef.current) {
       clearTimeout(reconnectTimerRef.current)
@@ -260,7 +145,7 @@ function App() {
       workletNodeRef.current = null
     }
     if (micStreamRef.current) {
-      micStreamRef.current.getTracks().forEach(track => track.stop())
+      micStreamRef.current.getTracks().forEach(t => t.stop())
       micStreamRef.current = null
     }
     if (audioContextRef.current) {
@@ -273,28 +158,21 @@ function App() {
       wsRef.current.close()
       wsRef.current = null
     }
-    pttHeldRef.current = false
-    setPttHeld(false)
   }
 
-  // -------------------------------------------------------------------------
-  // Voice change — sends a set_voice control frame to the backend.
-  // Voice takes effect on the next utterance (not mid-stream).
-  // -------------------------------------------------------------------------
-  const handleVoiceSelect = (voiceId: string) => {
-    setActiveVoice(voiceId)
-    if (wsRef.current?.readyState === WebSocket.OPEN) {
-      wsRef.current.send(JSON.stringify({
-        type: 'control',
-        action: 'set_voice',
-        voice: voiceId,
-      }))
-    }
+  // ---------------------------------------------------------------------------
+  // Mute toggle — silences mic chunks sent to backend
+  // ---------------------------------------------------------------------------
+  const toggleMute = () => {
+    setIsMuted(prev => {
+      isMutedRef.current = !prev
+      return !prev
+    })
   }
 
-  // -------------------------------------------------------------------------
+  // ---------------------------------------------------------------------------
   // Mic capture
-  // -------------------------------------------------------------------------
+  // ---------------------------------------------------------------------------
   const startMicCapture = async (ws: WebSocket) => {
     const stream = await navigator.mediaDevices.getUserMedia({
       audio: {
@@ -319,16 +197,17 @@ function App() {
     micSource.connect(workletNode)
 
     workletNode.port.onmessage = (event: MessageEvent<Float32Array>) => {
-      const shouldSend = !isPTTModeRef.current || pttHeldRef.current
-      if (ws.readyState === WebSocket.OPEN && shouldSend) {
+      // Always send audio — even when Maya is speaking — so VAD can detect
+      // interrupts. The mute flag only suppresses user's own awareness.
+      if (ws.readyState === WebSocket.OPEN && !isMutedRef.current) {
         ws.send(event.data.buffer)
       }
     }
   }
 
-  // -------------------------------------------------------------------------
+  // ---------------------------------------------------------------------------
   // WebSocket connection
-  // -------------------------------------------------------------------------
+  // ---------------------------------------------------------------------------
   const connectWebSocket = async () => {
     if (
       wsRef.current &&
@@ -380,7 +259,6 @@ function App() {
             ])
           } else if (data.type === 'error') {
             console.error('[Maya] Server error:', data.msg)
-            setStatus(`Error: ${data.msg}`)
           }
         } catch {
           console.warn('[Maya] Malformed WS message')
@@ -406,75 +284,97 @@ function App() {
     wsRef.current = ws
   }
 
-  // -------------------------------------------------------------------------
-  // Toggle session — start or stop.
-  // On stop: compute recap before clearing messages, then reset all state.
-  // On start: clear previous recap, record start time, open WS.
-  // -------------------------------------------------------------------------
-  const toggleSession = () => {
-    if (isActive) {
-      // Compute recap using current messages (captured at click time)
-      const exchangeCount = messages.filter(m => m.role === 'maya').length
-      const durationMs = sessionStartRef.current != null
-        ? Date.now() - sessionStartRef.current
-        : 0
-      if (messages.length > 0) {
-        setSessionRecap({ durationMs, exchangeCount })
-      }
-
-      setStatus('Deactivating...')
-      cleanupSession()
-      setIsActive(false)
-      setVolume(0)
-      setStatus('Ready')
-      setMessages([])
-      setIsPTTMode(false)
-      setMood(null)
-    } else {
-      setSessionRecap(null)
-      setMessages([])
-      sessionStartRef.current = Date.now()
-      connectWebSocket()
-    }
+  // ---------------------------------------------------------------------------
+  // Start / end call
+  // ---------------------------------------------------------------------------
+  const startCall = () => {
+    if (isActive || micError) return
+    setMessages([])
+    setIsMuted(false)
+    connectWebSocket()
   }
 
-  // -------------------------------------------------------------------------
+  const endCall = () => {
+    setStatus('Deactivating...')
+    cleanupSession()
+    setIsActive(false)
+    setVolume(0)
+    setStatus('Ready')
+    setIsMuted(false)
+  }
+
+  // ---------------------------------------------------------------------------
+  // Status label
+  // ---------------------------------------------------------------------------
+  const statusLabel = (() => {
+    if (micError) return 'mic access required'
+    if (!isActive) return ''   // greeting handles pre-call text
+    const s = status.toLowerCase()
+    if (s.includes('listening')) return 'listening'
+    if (s.includes('transcrib') || s.includes('understand')) return 'understanding...'
+    if (s.includes('thinking')) return 'thinking...'
+    if (s.includes('loading') || s.includes('waking')) return 'waking up...'
+    if (s.includes('speaking')) return 'speaking...'
+    if (s.includes('reconnect')) return 'reconnecting...'
+    if (s.includes('connect')) return 'connecting...'
+    return s
+  })()
+
+  // ---------------------------------------------------------------------------
   // Render
-  // -------------------------------------------------------------------------
-  const statusLabel = toStatusLabel(status, isActive, micError)
-
-  const displayLabel = isPTTMode && isActive
-    ? (pttHeld ? 'speaking' : 'hold space to speak')
-    : statusLabel
-
+  // ---------------------------------------------------------------------------
   return (
-    <div className="min-h-screen flex flex-col items-center bg-background px-6 pb-20">
+    <div className="fixed inset-0 flex flex-col items-center justify-center bg-background overflow-hidden px-6">
 
-      {/* ---- Orb + Name + Status + Controls ---- */}
-      <div className="flex flex-col items-center gap-5 pt-[15vh] sm:pt-[20vh] pb-12 flex-shrink-0">
+      {/* ---- Pre-call greeting ---- */}
+      {!isActive && !micError && (
+        <div className="absolute top-[26vh] flex flex-col items-center gap-2">
+          <p className="greeting-text">{greeting}</p>
+        </div>
+      )}
 
-        {/* Orb with optional pulse rings */}
+      {/* ---- Orb area ---- */}
+      <div className="flex flex-col items-center gap-5 flex-shrink-0">
+
+        {/* Orb */}
         <div
-          className={`relative flex items-center justify-center ${!micError ? 'cursor-pointer' : 'cursor-default opacity-50'}`}
-          onClick={!micError ? toggleSession : undefined}
-          role="button"
-          aria-label={isActive ? 'End session' : 'Start session'}
+          className={`relative flex items-center justify-center ${!isActive && !micError ? 'cursor-pointer' : ''}`}
+          onClick={!isActive && !micError ? startCall : undefined}
+          role={!isActive ? 'button' : undefined}
+          aria-label={!isActive ? 'Start call with Maya' : undefined}
         >
-          {userIsSpeaking && (
+          {/* Volume ripple rings — user speaking or Maya speaking */}
+          {isActive && volume > 0.08 && (
             <>
-              <div className="absolute w-[210px] h-[210px] rounded-full orb-ring animate-pulse-ring" />
               <div
-                className="absolute w-[185px] h-[185px] rounded-full orb-ring animate-pulse-ring"
-                style={{ animationDelay: '0.55s' }}
+                className="absolute rounded-full orb-ring animate-vol-ring"
+                style={{
+                  width: `${160 + Math.min(volume * 40, 60)}px`,
+                  height: `${160 + Math.min(volume * 40, 60)}px`,
+                  opacity: Math.min(volume * 0.5, 0.45),
+                }}
+              />
+              <div
+                className="absolute rounded-full orb-ring animate-vol-ring"
+                style={{
+                  width: `${160 + Math.min(volume * 65, 90)}px`,
+                  height: `${160 + Math.min(volume * 65, 90)}px`,
+                  opacity: Math.min(volume * 0.3, 0.25),
+                  animationDelay: '0.25s',
+                }}
               />
             </>
           )}
 
+          {/* Interrupt ring */}
           {userInterrupting && (
-            <div className="absolute w-[200px] h-[200px] rounded-full orb-ring-interrupt animate-interrupt-ring" />
+            <div className="absolute w-[210px] h-[210px] rounded-full orb-ring-interrupt animate-interrupt-ring" />
           )}
 
-          <div className={`orb orb-${orbState}`} />
+          <div
+            className={`orb orb-${orbState}`}
+            style={{ transform: `scale(${orbVolumeScale})` }}
+          />
         </div>
 
         {/* Name */}
@@ -482,108 +382,102 @@ function App() {
           maya
         </h1>
 
-        {/* Status label */}
-        <p className="text-[0.62rem] font-medium tracking-[0.18em] uppercase text-foreground/35 select-none h-4 transition-opacity duration-500">
-          {displayLabel}
-        </p>
-
-        {/* Mood indicator — shown when affect is detected after the first few exchanges */}
-        {mood && isActive && messages.filter(m => m.role === 'user').length >= 2 && (
-          <p className="mood-indicator" aria-live="polite">
-            {mood}
+        {/* Status label — only shown during active call */}
+        {isActive && (
+          <p className="text-[0.62rem] font-medium tracking-[0.18em] uppercase text-foreground/35 select-none h-4 transition-opacity duration-500">
+            {statusLabel}
           </p>
-        )}
-
-        {/* Push-to-talk toggle */}
-        {isActive && (
-          <button
-            onClick={() => setIsPTTMode(prev => !prev)}
-            className="text-[0.52rem] tracking-[0.14em] uppercase select-none transition-colors duration-300 ptt-toggle"
-            data-active={isPTTMode}
-            aria-label={isPTTMode ? 'Switch to voice activity detection' : 'Switch to push-to-talk mode'}
-          >
-            {isPTTMode ? '● push to talk' : '○ push to talk'}
-          </button>
-        )}
-
-        {/* Voice selector — shown during active session */}
-        {isActive && (
-          <div className="flex gap-4 items-center" role="group" aria-label="Voice persona">
-            {VOICE_OPTIONS.map(v => (
-              <button
-                key={v.id}
-                onClick={() => handleVoiceSelect(v.id)}
-                className="voice-btn"
-                data-active={activeVoice === v.id}
-                aria-label={`Use ${v.label} voice`}
-                aria-pressed={activeVoice === v.id}
-              >
-                {v.label}
-              </button>
-            ))}
-          </div>
         )}
 
       </div>
 
-      {/* ---- Session recap card — shown after session ends if there were exchanges ---- */}
-      {sessionRecap && !isActive && (
-        <div className="w-full max-w-xs mx-auto mb-8 animate-message-in">
-          <div className="session-recap">
-            <button
-              onClick={() => setSessionRecap(null)}
-              className="session-recap-close"
-              aria-label="Dismiss session recap"
-            >
-              ×
-            </button>
-            <p className="session-recap-stat">
-              {formatDuration(sessionRecap.durationMs)}
-              {' · '}
-              {sessionRecap.exchangeCount} exchange{sessionRecap.exchangeCount !== 1 ? 's' : ''}
-            </p>
-          </div>
+      {/* ---- Call controls — shown only during active call ---- */}
+      {isActive && (
+        <div className="call-controls">
+          <button
+            onClick={toggleMute}
+            className={`call-btn call-btn-mute ${isMuted ? 'call-btn-muted' : ''}`}
+            aria-label={isMuted ? 'Unmute' : 'Mute'}
+            title={isMuted ? 'Unmute' : 'Mute'}
+          >
+            {isMuted ? (
+              // Muted mic icon
+              <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                <line x1="1" y1="1" x2="23" y2="23"/>
+                <path d="M9 9v3a3 3 0 0 0 5.12 2.12M15 9.34V4a3 3 0 0 0-5.94-.6"/>
+                <path d="M17 16.95A7 7 0 0 1 5 12v-2m14 0v2a7 7 0 0 1-.11 1.23"/>
+                <line x1="12" y1="19" x2="12" y2="23"/>
+                <line x1="8" y1="23" x2="16" y2="23"/>
+              </svg>
+            ) : (
+              // Active mic icon
+              <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                <path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/>
+                <path d="M19 10v2a7 7 0 0 1-14 0v-2"/>
+                <line x1="12" y1="19" x2="12" y2="23"/>
+                <line x1="8" y1="23" x2="16" y2="23"/>
+              </svg>
+            )}
+          </button>
+
+          <button
+            onClick={endCall}
+            className="call-btn call-btn-end"
+            aria-label="End call"
+            title="End call"
+          >
+            {/* Phone hang-up icon */}
+            <svg width="22" height="22" viewBox="0 0 24 24" fill="currentColor">
+              <path d="M6.6 10.8c1.4 2.8 3.8 5.1 6.6 6.6l2.2-2.2c.3-.3.7-.4 1-.2 1.1.4 2.3.6 3.6.6.6 0 1 .4 1 1V20c0 .6-.4 1-1 1-9.4 0-17-7.6-17-17 0-.6.4-1 1-1h3.5c.6 0 1 .4 1 1 0 1.3.2 2.5.6 3.6.1.3 0 .7-.2 1L6.6 10.8z"/>
+            </svg>
+          </button>
         </div>
       )}
 
-      {/* ---- Transcript panel ---- */}
-      {messages.length > 0 && (
-        <div className="w-full max-w-md flex flex-col gap-7">
-
-          <div className="w-16 h-px bg-border/50 self-center" />
-
-          {messages.map((msg) => (
-            <div
-              key={msg.id}
-              className={`flex flex-col gap-1 animate-message-in ${
-                msg.role === 'user' ? 'items-end pl-10' : 'items-start pr-10'
-              }`}
-            >
-              <span className="text-[0.58rem] tracking-[0.14em] uppercase text-foreground/28 font-medium">
-                {msg.role === 'user' ? 'you' : 'maya'}
-              </span>
-
-              <p className={`text-sm leading-relaxed text-foreground/68 ${
-                msg.role === 'user' ? 'text-right' : 'text-left'
-              }`}>
-                {msg.text.split(' ').map((word, wi) => (
-                  <span
-                    key={wi}
-                    className="inline word-reveal"
-                    style={{ animationDelay: `${Math.min(wi * 28, 1400)}ms` }}
-                  >
-                    {word}{' '}
+      {/* ---- Transcript — fixed frame, no scrolling ---- */}
+      {/* Shows at most 2 most-recent messages. Previous ones fade out automatically
+          because they leave the visible slice. Layout is fixed height so the page
+          never grows and the user never needs to scroll. */}
+      {isActive && messages.length > 0 && (() => {
+        const visible = messages.slice(-2)
+        const isLatest = (id: number) => id === visible[visible.length - 1].id
+        return (
+          <div className="transcript-frame">
+            {visible.map((msg, i) => {
+              const fade = !isLatest(msg.id)
+              return (
+                <div
+                  key={msg.id}
+                  className={`transcript-msg ${fade ? 'transcript-msg-fading' : 'animate-message-in'} ${
+                    msg.role === 'user' ? 'items-end' : 'items-start'
+                  }`}
+                  style={{ zIndex: i + 1 }}
+                >
+                  <span className="transcript-label">
+                    {msg.role === 'user' ? 'you' : 'maya'}
                   </span>
-                ))}
-              </p>
-            </div>
-          ))}
+                  <p className={`transcript-text ${msg.role === 'user' ? 'text-right' : 'text-left'}`}>
+                    {!fade
+                      ? msg.text.split(' ').map((word, wi) => (
+                          <span
+                            key={wi}
+                            className="inline word-reveal"
+                            style={{ animationDelay: `${Math.min(wi * 28, 1400)}ms` }}
+                          >
+                            {word}{' '}
+                          </span>
+                        ))
+                      : msg.text
+                    }
+                  </p>
+                </div>
+              )
+            })}
+          </div>
+        )
+      })()}
 
-          <div ref={transcriptEndRef} />
-        </div>
-      )}
-
-      {/* ---- Mic error (fixed at bottom) ---- */}
+      {/* ---- Mic error ---- */}
       {micError && (
         <p className="fixed bottom-8 left-0 right-0 text-xs text-red-600/55 text-center px-8">
           {micError}. Allow microphone access in your browser and try again.

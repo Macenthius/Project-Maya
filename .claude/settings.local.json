@@ -1,0 +1,7 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(VIRTUAL_ENV=\"d:/Main/Project Polymath/Python/Maya/.venv\" .venv/Scripts/maturin.exe develop --release)"
+    ]
+  }
+}

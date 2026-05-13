@@ -23,7 +23,7 @@ echo ============================================================
 
 REM --- Backend ---
 echo [1/2] Starting Maya Core (FastAPI + uvicorn)...
-start "Maya Backend" cmd /k "cd /d %PROJECT_ROOT% && call .venv\Scripts\activate.bat && cd maya_core && python src\main.py"
+start "Maya Backend" cmd /k "cd /d %PROJECT_ROOT% && call .venv\Scripts\activate.bat && cd maya_core && python -m src.main"
 
 REM --- Poll GET /health until the backend is ready (max 30 attempts, 1s apart) ---
 echo Waiting for backend to be ready...

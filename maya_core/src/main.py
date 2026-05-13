@@ -93,7 +93,7 @@ tts_service: TTSService
 # Math: 300 ms / (512 samples / 16000 Hz) = 300 ms / 32 ms = ~10 chunks
 # ---------------------------------------------------------------------------
 MAX_SPEECH_BUFFER_CHUNKS: int = 500  # ~16s @ 512 samples/chunk @ 16kHz
-MIN_SPEECH_BUFFER_CHUNKS: int = 10   # ~320ms — below this, discard as noise
+MIN_SPEECH_BUFFER_CHUNKS: int = 3    # ~96ms — below this, discard as noise (clicks/pops)
 
 # ---------------------------------------------------------------------------
 # Security limits
@@ -521,11 +521,6 @@ async def websocket_endpoint(websocket: WebSocket):
     # Starting empty means each new WebSocket connection gets a fresh conversation.
     session_history: list[dict[str, str]] = []
 
-    # Active TTS voice for this session — updated by "set_voice" control frames.
-    # Captured by value when creating _handle_speech_end tasks, so voice changes
-    # take effect on the next utterance (not mid-stream).
-    session_voice: str = settings.tts.voice
-
     # Interrupt support:
     #   interrupt_event — threading.Event signalled when the user speaks during playback.
     #                     _stream_and_play checks this flag between sentences.
@@ -583,18 +578,8 @@ async def websocket_endpoint(websocket: WebSocket):
                         raise ValueError("Expected JSON object with 'type' key")
                     logger.debug("Control frame: type=%s", ctrl.get("type"))
 
-                    # Handle set_voice — lets the UI switch Kokoro persona mid-session.
-                    # Voice change takes effect on the next utterance (not mid-stream).
-                    if ctrl.get("type") == "control" and ctrl.get("action") == "set_voice":
-                        new_voice = str(ctrl.get("voice", ""))
-                        if new_voice in settings.tts.available_voices:
-                            session_voice = new_voice
-                            logger.info("Session voice changed to: %s", new_voice)
-                        else:
-                            logger.warning(
-                                "Unrecognised voice '%s' from %s — ignoring.",
-                                new_voice, websocket.client,
-                            )
+                    # Control frames reserved for future use
+                    logger.debug("Control frame received: type=%s", ctrl.get("type"))
 
                 except (json.JSONDecodeError, ValueError) as exc:
                     logger.warning(
@@ -645,7 +630,7 @@ async def websocket_endpoint(websocket: WebSocket):
                 task = asyncio.create_task(
                     _handle_speech_end(
                         websocket, captured_buffer, session_history, interrupt_event,
-                        session_voice,
+                        settings.tts.voice,
                     )
                 )
                 # Track tasks created while lock is held — they may need cancellation
@@ -673,7 +658,7 @@ async def websocket_endpoint(websocket: WebSocket):
                     task = asyncio.create_task(
                         _handle_speech_end(
                             websocket, captured_buffer, session_history, interrupt_event,
-                            session_voice,
+                            settings.tts.voice,
                         )
                     )
                     if inference_lock.locked():

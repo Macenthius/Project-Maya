@@ -44,20 +44,21 @@ class VADConfig(BaseModel):
       300ms filters coughs, clicks, and speaker bleed-through.
     """
 
-    threshold: float = float(os.environ.get("MAYA_VAD_THRESHOLD", "0.5"))
+    threshold: float = float(os.environ.get("MAYA_VAD_THRESHOLD", "0.4"))
     min_speech_duration_ms: int = int(os.environ.get("MAYA_VAD_MIN_MS", "300"))
 
 
 class STTConfig(BaseModel):
     """faster-whisper Speech-to-Text configuration.
 
-    VRAM: ~500 MB (small model, INT8 quantisation)
+    Device: CPU (int8). GPU path requires cublas64_12.dll from the CUDA 12 toolkit.
+    Set MAYA_STT_DEVICE=cuda and MAYA_STT_COMPUTE_TYPE=int8_float16 to enable GPU STT.
     """
 
     model_size: str = os.environ.get("MAYA_STT_MODEL", "small")
-    # int8_float16 = fast GPU inference with minimal VRAM
-    compute_type: str = "int8_float16"
-    device: str = os.environ.get("MAYA_STT_DEVICE", "cuda")
+    # int8 = CPU-compatible; int8_float16 requires cublas64_12.dll (CUDA toolkit)
+    compute_type: str = os.environ.get("MAYA_STT_COMPUTE_TYPE", "int8")
+    device: str = os.environ.get("MAYA_STT_DEVICE", "cpu")
     # beam_size=1 maximises speed; accuracy loss is negligible for conversation
     beam_size: int = 1
     language: str = "en"
@@ -107,21 +108,11 @@ class TTSConfig(BaseModel):
         "MAYA_TTS_VOICES_PATH",
         r"d:\Main\Project Polymath\Python\Maya\models\voices-v1.0.bin",
     )
-    # af_bella = warm, pleasant American female — best for therapeutic tone
-    voice: str = os.environ.get("MAYA_TTS_VOICE", "af_bella")
+    # af_bella = warm, pleasant American female — Maya's fixed voice
+    voice: str = "af_bella"
     # Speed 1.0 = natural pace; slightly below can feel more thoughtful
     speed: float = float(os.environ.get("MAYA_TTS_SPEED", "0.95"))
     lang: str = "en-us"
-    # Voices the user can select at runtime via the UI voice selector.
-    # All are valid Kokoro-onnx v1.0 presets loaded from the single voices-v1.0.bin file.
-    available_voices: list[str] = [
-        v.strip()
-        for v in os.environ.get(
-            "MAYA_TTS_AVAILABLE_VOICES",
-            "af_bella,af_sarah,am_adam,bf_emma",
-        ).split(",")
-        if v.strip()
-    ]
 
 
 class AppConfig(BaseModel):

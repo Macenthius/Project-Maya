@@ -14,9 +14,20 @@ Protocol (what Python calls on the Rust engine):
   engine.write_numpy(np_array, 24000)        — resample + play (zero-copy)
   engine.device_sample_rate()               — query device Hz
   engine.stop()                              — close stream
+
+Thread-safety note:
+  The Rust AudioEngine is marked #[pyclass(unsendable)] — PyO3 panics if any
+  method is called from a thread other than the one that created the object.
+  AudioService therefore owns a dedicated audio thread that creates and drives
+  the engine exclusively. All public methods enqueue commands via a queue.Queue;
+  the audio thread is the only consumer. This pattern keeps the engine on one
+  thread while allowing callers (including ThreadPoolExecutor workers) to send
+  audio from any thread safely.
 """
 
 import logging
+import queue
+import threading
 from typing import Protocol
 
 import numpy as np
@@ -57,9 +68,18 @@ class AudioEngine(Protocol):
 # Kokoro TTS native output rate — Rust resamples this to device rate
 _KOKORO_SAMPLE_RATE: int = 24_000
 
+# Sentinel to signal the audio thread to stop
+_STOP_SENTINEL = object()
+
 
 class AudioService:
     """Output-only audio service. Wraps the Rust AudioEngine or its mock.
+
+    The Rust AudioEngine is #[pyclass(unsendable)]: PyO3 panics if any method
+    is invoked from a thread other than its creator. To satisfy this constraint
+    while allowing callers on any thread (e.g. ThreadPoolExecutor workers), all
+    engine operations are dispatched through a queue to a dedicated audio thread
+    that owns the engine for its entire lifetime.
 
     All write methods accept numpy arrays and delegate to the underlying
     Rust engine, which handles resampling (24kHz → device rate).
@@ -67,25 +87,103 @@ class AudioService:
 
     def __init__(self) -> None:
         self._running = False
+        self._cmd_queue: queue.Queue = queue.Queue()
+        self._device_sample_rate: int = 48_000  # Updated after start()
+
+        # The audio thread is created here but the engine is instantiated inside
+        # the thread itself so the thread ID is the engine's owner thread.
+        self._audio_thread = threading.Thread(
+            target=self._audio_loop,
+            name="maya-audio",
+            daemon=True,
+        )
+        # Event set by the audio thread once start() has completed and the
+        # device sample rate is known.
+        self._started_event = threading.Event()
+        self._start_error: Exception | None = None
 
         if _RUST_AUDIO_AVAILABLE:
-            self._engine = maya_audio.AudioEngine()
             logger.info("AudioService: using Rust (cpal + rubato) engine.")
         else:
-            self._engine = MockAudioEngine()
             logger.info("AudioService: using MockAudioEngine (no speaker output).")
 
+        self._audio_thread.start()
+
+    # ------------------------------------------------------------------
+    # Audio thread — owns the engine for its entire lifetime.
+    # ------------------------------------------------------------------
+
+    def _audio_loop(self) -> None:
+        """Main loop of the dedicated audio thread.
+
+        Creates the engine, calls start(), then processes commands from
+        _cmd_queue until the stop sentinel is received.
+        """
+        if _RUST_AUDIO_AVAILABLE:
+            engine = maya_audio.AudioEngine()
+        else:
+            engine = MockAudioEngine()
+
+        try:
+            engine.start()
+            self._device_sample_rate = engine.device_sample_rate()
+        except Exception as exc:
+            self._start_error = exc
+            self._started_event.set()
+            logger.error("AudioService: engine.start() failed: %s", exc)
+            return
+
+        self._started_event.set()  # Unblock AudioService.start()
+
+        while True:
+            cmd = self._cmd_queue.get()
+            if cmd is _STOP_SENTINEL:
+                break
+
+            action = cmd[0]
+            try:
+                if action == "write":
+                    _, data, input_rate = cmd
+                    if _RUST_AUDIO_AVAILABLE:
+                        written = engine.write_numpy(data, input_rate)
+                    else:
+                        written = engine.write_resampled(data.tolist(), input_rate)
+                    logger.debug(
+                        "AudioService: wrote %d samples (input %d Hz → device rate).",
+                        written if isinstance(written, int) else 0,
+                        input_rate,
+                    )
+                elif action == "clear":
+                    engine.clear_buffer()
+            except Exception as exc:
+                logger.error("AudioService audio thread error (action=%s): %s", action, exc, exc_info=True)
+
+        try:
+            engine.stop()
+        except Exception as exc:
+            logger.error("AudioService: engine.stop() failed: %s", exc)
+
+    # ------------------------------------------------------------------
+    # Public API — safe to call from any thread.
+    # ------------------------------------------------------------------
+
     def start(self) -> None:
-        """Open the speaker output stream. Does not open any microphone input."""
-        self._engine.start()
+        """Wait for the audio thread to open the speaker stream.
+
+        Blocks until the engine has started and the device sample rate is known.
+        Raises if the engine failed to start.
+        """
+        self._started_event.wait()
+        if self._start_error is not None:
+            raise self._start_error
         self._running = True
-        rate = self._engine.device_sample_rate()
-        logger.info("AudioService started. Device sample rate: %d Hz.", rate)
+        logger.info("AudioService started. Device sample rate: %d Hz.", self._device_sample_rate)
 
     def stop(self) -> None:
-        """Close the speaker output stream."""
-        self._engine.stop()
+        """Signal the audio thread to close the stream and exit."""
         self._running = False
+        self._cmd_queue.put(_STOP_SENTINEL)
+        self._audio_thread.join(timeout=5.0)
         logger.info("AudioService stopped.")
 
     def clear_buffer(self) -> None:
@@ -100,15 +198,13 @@ class AudioService:
         """
         if not self._running:
             return
-        try:
-            self._engine.clear_buffer()
-        except Exception as exc:
-            logger.error("Error clearing audio buffer: %s", exc)
+        self._cmd_queue.put(("clear",))
 
     def write_audio_chunk(self, data: np.ndarray, input_rate: int = _KOKORO_SAMPLE_RATE) -> None:
         """Write a float32 numpy array to the speaker. Rust resamples internally.
 
         This is the primary audio output path. Called once per TTS sentence chunk.
+        Safe to call from any thread — dispatches to the dedicated audio thread.
 
         Args:
             data: float32 PCM in [-1.0, 1.0] at input_rate Hz.
@@ -119,30 +215,16 @@ class AudioService:
         if data.size == 0:
             return
 
-        try:
-            if data.dtype != np.float32:
-                data = data.astype(np.float32)
+        if data.dtype != np.float32:
+            data = data.astype(np.float32)
 
-            # Zero-copy path: pass numpy array directly if Rust extension is available.
-            # Rust reads Python's numpy memory buffer without .tolist() conversion.
-            if _RUST_AUDIO_AVAILABLE:
-                written = self._engine.write_numpy(data, input_rate)
-            else:
-                # MockAudioEngine only accepts lists — no zero-copy needed (no-op anyway)
-                written = self._engine.write_resampled(data.tolist(), input_rate)
-
-            logger.debug(
-                "AudioService: wrote %d samples (input %d Hz → device rate).",
-                written if isinstance(written, int) else 0,
-                input_rate,
-            )
-        except Exception as exc:
-            logger.error("Error writing audio chunk to speaker: %s", exc, exc_info=True)
+        # Copy the array before enqueuing — the caller's buffer may be reused.
+        self._cmd_queue.put(("write", data.copy(), input_rate))
 
     @property
     def device_sample_rate(self) -> int:
         """Return the hardware device's native sample rate."""
-        return self._engine.device_sample_rate()
+        return self._device_sample_rate
 
 
 # ---------------------------------------------------------------------------

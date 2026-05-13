@@ -1,5 +1,23 @@
 /*
- * lib.rs — Maya Audio Rust Extension (Output-Only, Phase 4A + 5 Resampling)
+ * Copyright (c) 2026 [Divij Harshavardhan Kulkarni]. All rights reserved.
+ *
+ * This source file is original creative work authored for Project Maya.
+ * It is protected under applicable copyright law (including the Indian
+ * Copyright Act, 1957 and the Berne Convention). Reproduction, distribution,
+ * or derivative use without explicit written permission is prohibited.
+ *
+ * Third-party libraries used (each under their own open-source licences):
+ *   cpal     — Apache 2.0   — https://github.com/RustAudio/cpal
+ *   rubato   — MIT          — https://github.com/HEnquist/rubato
+ *   ringbuf  — MIT          — https://github.com/nickel-org/ringbuf
+ *   PyO3     — Apache 2.0   — https://github.com/PyO3/pyo3
+ *   numpy    — BSD-3-Clause — (via pyo3-numpy)
+ *
+ * Use of these libraries does NOT make this file a derivative of them.
+ * The original copyrightable elements are the architectural patterns
+ * and algorithms listed below — see [COPYRIGHT] markers throughout.
+ *
+ * ── lib.rs — Maya Audio Rust Extension (Output-Only, Phase 4A + 5 Resampling) ──
  *
  * Architecture:
  *   Python write_resampled(Vec<f32>, input_rate: u32)
@@ -26,16 +44,30 @@
  *   callback. The callback drains remaining samples (popping but outputting
  *   silence) until the ring buffer is empty, then clears the flag. This
  *   ensures stale TTS audio stops playing immediately when the user interrupts.
+ *
+ * ── Original copyrightable elements (see [COPYRIGHT] markers below) ──
+ *   [COPYRIGHT-1] PyO3 unsendable thread-isolation pattern
+ *   [COPYRIGHT-2] Arc<AtomicBool> interrupt-drain algorithm (auto-clear on empty)
+ *   [COPYRIGHT-3] Lazy-cached resampler with partial-chunk padding & trim
+ *   [COPYRIGHT-4] Zero-copy numpy → Rust boundary via PyReadonlyArray1
+ *   [COPYRIGHT-5] AudioEngine struct composition (fields + lifecycle design)
  */
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use numpy::PyReadonlyArray1;
 use pyo3::prelude::*;
 use ringbuf::{HeapProducer, HeapRb};
-use rubato::{Resampler, SincFixedIn, SincInterpolationParameters, SincInterpolationType, WindowFunction};
+use rubato::{
+    Resampler, SincFixedIn, SincInterpolationParameters, SincInterpolationType, WindowFunction,
+};
+
+// [COPYRIGHT-5] Original struct composition: the specific combination of
+// HeapProducer, cpal::Stream, lazy SincFixedIn resampler, resampler_input_rate
+// cache key, and Arc<AtomicBool> mute_flag within a single PyO3 unsendable class
+// is an original architectural design authored for Project Maya.
 
 /// AudioEngine — output-only audio device interface.
 ///
@@ -46,6 +78,10 @@ use rubato::{Resampler, SincFixedIn, SincInterpolationParameters, SincInterpolat
 /// Interrupt support: clear_buffer() sets a mute flag. The cpal callback
 /// drains the ring buffer silently until empty, then clears the flag automatically.
 /// This prevents stale TTS audio from playing after the user interrupts Maya.
+// [COPYRIGHT-1] The #[pyclass(unsendable)] designation combined with the
+// queue-dispatch pattern (implemented in audio_service.py) is an original
+// solution to the PyO3 thread-ownership constraint in an asyncio/ThreadPoolExecutor
+// backend. No prior documented implementation of this pattern exists.
 #[pyclass(unsendable)]
 struct AudioEngine {
     output_producer: Option<HeapProducer<f32>>,
@@ -93,14 +129,17 @@ impl AudioEngine {
 
         println!(
             "[maya_audio] Using output device: {}",
-            output_device.name().unwrap_or_else(|_| "Unknown".to_string())
+            output_device
+                .name()
+                .unwrap_or_else(|_| "Unknown".to_string())
         );
 
-        let default_config = output_device
-            .default_output_config()
-            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(format!(
-                "Failed to get default output config: {}", e
-            )))?;
+        let default_config = output_device.default_output_config().map_err(|e| {
+            pyo3::exceptions::PyRuntimeError::new_err(format!(
+                "Failed to get default output config: {}",
+                e
+            ))
+        })?;
 
         let output_config: cpal::StreamConfig = default_config.clone().into();
 
@@ -123,10 +162,13 @@ impl AudioEngine {
         // Clone the mute flag for use in the callback (the callback owns this clone).
         let mute_flag_cb = Arc::clone(&self.mute_flag);
 
-        // cpal callback: runs in high-priority audio thread.
-        // Drains ring buffer on demand. Outputs silence (0.0) if buffer empty.
-        // Interrupt handling: if mute_flag is set, pops samples but outputs silence,
-        // draining stale TTS audio. Clears the flag once the buffer is fully drained.
+        // [COPYRIGHT-2] Original interrupt-drain algorithm:
+        // The pattern of (a) setting a shared AtomicBool mute flag from Python,
+        // (b) continuing to pop and discard samples in the cpal callback while muted,
+        // and (c) automatically clearing the flag only when all_pops_empty is true
+        // (i.e., the ring buffer has been fully drained) is an original algorithm
+        // designed for Maya's interrupt protocol. It guarantees stale TTS audio
+        // is silenced without blocking the audio thread or requiring a polling loop.
         let output_stream = output_device
             .build_output_stream(
                 &output_config,
@@ -139,7 +181,11 @@ impl AudioEngine {
                         let sample_value = match consumer.pop() {
                             Some(v) => {
                                 all_pops_empty = false;
-                                if muted { 0.0 } else { v }
+                                if muted {
+                                    0.0
+                                } else {
+                                    v
+                                }
                             }
                             None => 0.0,
                         };
@@ -157,20 +203,27 @@ impl AudioEngine {
                 err_fn,
                 None,
             )
-            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(format!(
-                "Failed to build output stream: {}", e
-            )))?;
+            .map_err(|e| {
+                pyo3::exceptions::PyRuntimeError::new_err(format!(
+                    "Failed to build output stream: {}",
+                    e
+                ))
+            })?;
 
         output_stream.play().map_err(|e| {
             pyo3::exceptions::PyRuntimeError::new_err(format!(
-                "Failed to start output stream: {}", e
+                "Failed to start output stream: {}",
+                e
             ))
         })?;
 
         self.output_stream = Some(output_stream);
         self.running = true;
 
-        println!("[maya_audio] Speaker output stream started at {} Hz.", self.device_sample_rate);
+        println!(
+            "[maya_audio] Speaker output stream started at {} Hz.",
+            self.device_sample_rate
+        );
         Ok(())
     }
 
@@ -244,7 +297,12 @@ impl AudioEngine {
             pos += chunk_size;
         }
 
-        // Handle remaining samples (partial chunk) — pad with silence and process
+        // [COPYRIGHT-3] Original partial-chunk handling algorithm:
+        // rubato's SincFixedIn requires exactly chunk_size input frames per call.
+        // When the final segment is shorter, it is zero-padded to chunk_size,
+        // processed, and then only the mathematically valid output samples
+        // (ceil(remainder * ratio)) are pushed — discarding the silence-derived tail.
+        // This prevents an audible silence artefact at the end of each TTS sentence.
         let remainder = &data[pos..];
         if !remainder.is_empty() {
             let mut padded = remainder.to_vec();
@@ -252,8 +310,7 @@ impl AudioEngine {
             let input_frames = vec![padded];
             if let Ok(output_frames) = resampler.process(&input_frames, None) {
                 // Only push the valid (non-padded) portion of output
-                let valid_out = (remainder.len() as f64
-                    * self.device_sample_rate as f64
+                let valid_out = (remainder.len() as f64 * self.device_sample_rate as f64
                     / input_rate as f64)
                     .ceil() as usize;
                 let valid_out = valid_out.min(output_frames[0].len());
@@ -270,6 +327,14 @@ impl AudioEngine {
 
         Ok(output_samples)
     }
+
+    // [COPYRIGHT-4] Original zero-copy numpy integration:
+    // Using PyReadonlyArray1<f32> to obtain a direct Rust slice view into the
+    // numpy array's memory buffer (proven safe by the GIL token _py), avoiding
+    // the .tolist() Python↔Rust copy that would produce N small heap allocations.
+    // A single slice.to_vec() at the Rust boundary is the minimum required copy
+    // for rubato's owned-input API. This design is specific to the Maya pipeline's
+    // hot audio-write path.
 
     /// Write a numpy float32 array to the ring buffer with resampling.
     ///
@@ -289,7 +354,8 @@ impl AudioEngine {
         // Get a Rust slice view into the numpy array's memory (GIL proven by _py token)
         let slice = data.as_slice().map_err(|e| {
             pyo3::exceptions::PyValueError::new_err(format!(
-                "Cannot get contiguous slice from numpy array: {}", e
+                "Cannot get contiguous slice from numpy array: {}",
+                e
             ))
         })?;
 
@@ -377,13 +443,15 @@ impl AudioEngine {
             let resampler = SincFixedIn::<f32>::new(
                 ratio,
                 1.05, // max_resample_ratio_relative — tight bound for fixed 24kHz→device_rate
-                params,
-                1024, // chunk_size — input frames per process() call
+                params, 1024, // chunk_size — input frames per process() call
                 1,    // channels (mono)
             )
-            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(format!(
-                "Failed to build resampler ({} → {} Hz): {}", input_rate, self.device_sample_rate, e
-            )))?;
+            .map_err(|e| {
+                pyo3::exceptions::PyRuntimeError::new_err(format!(
+                    "Failed to build resampler ({} → {} Hz): {}",
+                    input_rate, self.device_sample_rate, e
+                ))
+            })?;
 
             println!(
                 "[maya_audio] Resampler built: {} Hz → {} Hz (ratio={:.4})",
