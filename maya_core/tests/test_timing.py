@@ -12,7 +12,7 @@ from pathlib import Path
 
 import numpy as np
 
-from src.timing import TurnLog, TurnTimer, VramReader
+from src.timing import AudibleProbe, TurnLog, TurnTimer, VramReader
 from tests.conftest import pcm_bytes
 
 
@@ -93,6 +93,67 @@ class TestVramReader:
 
 
 # ---------------------------------------------------------------------------
+# AudibleProbe (Rust "first audible sample" timestamp, with fallback)
+# ---------------------------------------------------------------------------
+
+class _FakeRustEngine:
+    """Stands in for the rebuilt maya_audio AudioEngine's timing getters."""
+
+    def __init__(self) -> None:
+        self.onset_ns: int | None = None
+        self.clock_ns = 5_000_000_000
+
+    def arm_audible(self) -> None:
+        self.onset_ns = None
+
+    def audible_ns(self) -> int | None:
+        return self.onset_ns
+
+    def audio_clock_ns(self) -> int:
+        return self.clock_ns
+
+
+class TestAudibleProbe:
+    def test_converts_onset_to_perf_counter_timeline(self):
+        probe, engine = AudibleProbe(), _FakeRustEngine()
+        seq = probe.arm(engine)
+        engine.onset_ns = engine.clock_ns - 250_000_000  # 250 ms ago on the Rust clock
+        before = time.perf_counter()
+        audible = probe.read(engine, seq)
+        assert audible is not None
+        assert before - 0.26 < audible < time.perf_counter() - 0.24
+
+    def test_no_onset_yet_returns_none(self):
+        probe, engine = AudibleProbe(), _FakeRustEngine()
+        assert probe.read(engine, probe.arm(engine)) is None
+
+    def test_rearmed_by_later_turn_returns_none(self):
+        probe, engine = AudibleProbe(), _FakeRustEngine()
+        first = probe.arm(engine)
+        probe.arm(engine)  # next turn armed before the first record was read
+        engine.onset_ns = engine.clock_ns
+        assert probe.read(engine, first) is None
+
+    def test_old_build_or_mock_engine_falls_back_to_none(self):
+        from src.services.audio_service import MockAudioEngine  # noqa: PLC0415
+
+        probe = AudibleProbe()
+        for engine in (None, MockAudioEngine(), object()):
+            assert probe.arm(engine) is None
+            assert probe.read(engine, None) is None
+
+    def test_engine_error_returns_none(self):
+        probe, engine = AudibleProbe(), _FakeRustEngine()
+        seq = probe.arm(engine)
+
+        def _boom() -> int:
+            raise RuntimeError("engine gone")
+
+        engine.audible_ns = _boom
+        assert probe.read(engine, seq) is None
+
+
+# ---------------------------------------------------------------------------
 # End-to-end: one mocked turn writes one privacy-safe record
 # ---------------------------------------------------------------------------
 
@@ -160,3 +221,5 @@ class TestTurnRecordEndToEnd:
         assert not missing, f"missing marks: {missing}"
         times = [m[name] for name in ordered if name != "stream_end"]
         assert times == sorted(times), f"marks out of order: {m}"
+        # MockAudioEngine has no audible-timestamp API: the mark is simply absent.
+        assert "audible" not in m

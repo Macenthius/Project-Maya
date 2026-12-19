@@ -153,6 +153,10 @@ class TimingConfig(BaseModel):
     log_path: str = os.environ.get("MAYA_TIMING_LOG", str(REPO_ROOT / "logs" / "turns.jsonl"))
     # NVML device index used for VRAM readings (pynvml is optional).
     gpu_index: int = int(os.environ.get("MAYA_GPU_INDEX", "0"))
+    # Seconds to wait after a turn ends before reading the Rust "audible"
+    # timestamp: a one-sentence reply can finish before its first sample has
+    # left the speaker. Only applies when the Rust engine is in use.
+    settle_s: float = float(os.environ.get("MAYA_TIMING_SETTLE_S", "1.0"))
 
 
 class AppConfig(BaseModel):

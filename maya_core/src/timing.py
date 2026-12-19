@@ -22,6 +22,8 @@ Mark names (milliseconds since "speech_end" in the written record):
   tts_first_start/end   Kokoro synthesis of the first sentence
   first_enqueued    first audio chunk handed to AudioService (queue put)
   first_written     Rust engine finished resample + ring-buffer push
+  audible           first non-muted sample left the device (Rust cpal callback
+                    estimate; needs the rebuilt maya_audio, else absent)
   stream_end        LLM → TTS loop finished
 
 Design notes:
@@ -205,6 +207,65 @@ class TurnTimer:
             "values": values,
             "vram_mb": vram_mb,
         }
+
+
+class AudibleProbe:
+    """Reads the Rust engine's "first audible sample" timestamp, if it has one.
+
+    The Rust callback records when the first non-muted sample after an empty
+    buffer was played (ns on its own monotonic clock). arm() resets it before a
+    reply's first chunk; read() converts it to the perf_counter() timeline.
+
+    Every method runs on the audio thread (the engine is unsendable). Old Rust
+    builds and MockAudioEngine lack the methods: read() then returns None.
+
+    An arm sequence number guards against a race: if the next turn re-arms the
+    engine before this turn's record is read, read() returns None rather than
+    the next turn's onset.
+    """
+
+    def __init__(self) -> None:
+        self._seq = 0
+        self._lock = threading.Lock()
+
+    @staticmethod
+    def supported(engine: Any) -> bool:
+        """True if the engine exposes the audible-timestamp API."""
+        return engine is not None and all(
+            hasattr(engine, name) for name in ("arm_audible", "audible_ns", "audio_clock_ns")
+        )
+
+    def arm(self, engine: Any) -> int | None:
+        """Reset the engine's onset timestamp. Returns the arm sequence number."""
+        if not self.supported(engine):
+            return None
+        try:
+            engine.arm_audible()
+        except Exception:
+            logger.warning("AudibleProbe: arm_audible failed", exc_info=True)
+            return None
+        with self._lock:
+            self._seq += 1
+            return self._seq
+
+    def read(self, engine: Any, seq: int | None) -> float | None:
+        """Return the onset as a perf_counter() value, or None if unknown."""
+        if seq is None or not self.supported(engine):
+            return None
+        with self._lock:
+            if seq != self._seq:
+                return None  # re-armed by a later turn
+        try:
+            onset_ns = engine.audible_ns()
+            if onset_ns is None:
+                return None
+            # Pair the two clocks: both are monotonic, read back to back.
+            now_ns = engine.audio_clock_ns()
+            now_pc = perf_counter()
+        except Exception:
+            logger.warning("AudibleProbe: reading audible_ns failed", exc_info=True)
+            return None
+        return now_pc - (now_ns - onset_ns) / 1e9
 
 
 class TurnLog:

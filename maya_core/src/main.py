@@ -58,7 +58,7 @@ from src.services.audio_service import _RUST_AUDIO_AVAILABLE, AudioService
 from src.services.llm_service import LLMService
 from src.services.stt_service import STTService
 from src.services.tts_service import TTSService
-from src.timing import TurnLog, TurnTimer, VramReader
+from src.timing import AudibleProbe, TurnLog, TurnTimer, VramReader
 
 # ---------------------------------------------------------------------------
 # Logging
@@ -93,6 +93,10 @@ tts_service: TTSService
 # touch NVML or the log file; lifespan swaps in the real ones.
 vram_reader: VramReader = VramReader(enabled=False)
 turn_log: TurnLog = TurnLog(None, enabled=False)
+audible_probe = AudibleProbe()
+# Delay before reading the Rust "audible" timestamp; 0 unless the Rust engine
+# is in use (set in lifespan), so tests write their records immediately.
+_timing_settle_s: float = 0.0
 # Turns that reached the pipeline since server start. Turn 1 is "cold".
 _turns_started: int = 0
 
@@ -141,7 +145,7 @@ _active_connections: dict[str, int] = {}
 async def lifespan(app: FastAPI):
     """Application lifespan: initialise and teardown all services."""
     global audio_service, vad_engine_factory, stt_service, llm_service, tts_service
-    global vram_reader, turn_log
+    global vram_reader, turn_log, _timing_settle_s
 
     logger.info("=" * 60)
     logger.info("Initialising Maya Core (STT + LLM + TTS pipeline)...")
@@ -214,6 +218,7 @@ async def lifespan(app: FastAPI):
     if turn_log.enabled:
         logger.info("Per-turn timing log: %s", turn_log.path)
     turn_log.write_header(_timing_header())
+    _timing_settle_s = settings.timing.settle_s if _RUST_AUDIO_AVAILABLE else 0.0
 
     logger.info("Maya Core ready. Listening on ws://%s:%d/ws", settings.host, settings.websocket_port)
     yield
@@ -372,10 +377,25 @@ def _finish_turn_timing(timer: TurnTimer) -> None:
 
     Queued on the audio thread so it runs after every write of this turn
     (FIFO); that guarantees the "first_written" mark is already set.
+    If audio was sent, waits _timing_settle_s first so the Rust "audible"
+    timestamp of a short reply has time to be recorded.
     """
     if timer.value("status") is None:
         timer.set("status", "unknown")
-    audio_service.run_on_audio_thread(lambda _engine: turn_log.write(timer.to_record()))
+
+    def _write(engine: object) -> None:
+        audible = audible_probe.read(engine, timer.value("audible_arm"))
+        enqueued = timer.get("first_enqueued")
+        # Sanity check: an onset before this turn's audio was queued is stale.
+        if audible is not None and enqueued is not None and audible >= enqueued:
+            timer.mark_at("audible", audible, once=True)
+        turn_log.write(timer.to_record())
+
+    if _timing_settle_s > 0 and timer.has("first_enqueued"):
+        loop = asyncio.get_running_loop()
+        loop.call_later(_timing_settle_s, audio_service.run_on_audio_thread, _write)
+    else:
+        audio_service.run_on_audio_thread(_write)
 
 
 async def _handle_speech_end(
@@ -622,6 +642,11 @@ async def _run_turn(
                         on_written = None
                         if sentences_played == 0:
                             on_written = lambda _n: timer.mark("first_written", once=True)  # noqa: E731
+                            # Reset the Rust onset timestamp before this write
+                            # (same FIFO queue, so it runs first).
+                            audio_service.run_on_audio_thread(
+                                lambda e: timer.set("audible_arm", audible_probe.arm(e))
+                            )
                             timer.mark("first_enqueued")
                         # Pass 24 kHz audio to Rust; it resamples to device rate
                         audio_service.write_audio_chunk(

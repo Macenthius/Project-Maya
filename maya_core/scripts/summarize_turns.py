@@ -38,6 +38,7 @@ STAGES: list[tuple[str, str, str]] = [
     ("llm_generation", "llm_last_token", "llm_first_token"),
     ("tts_first_sentence", "tts_first_end", "tts_first_start"),
     ("enqueue_to_written", "first_written", "first_enqueued"),
+    ("written_to_audible", "audible", "first_written"),
     ("TTFA_written", "first_written", "speech_end"),
     ("TTFA_audible", "audible", "speech_end"),
 ]

@@ -29,9 +29,12 @@ The server appends one JSON line per turn to `logs/turns.jsonl`. The `logs/` fol
 | `tts_first_start/end` | Kokoro synthesis of the first sentence |
 | `first_enqueued` | First audio chunk handed to `AudioService` |
 | `first_written` | Rust engine finished resample + ring-buffer push |
+| `audible` | First non-muted sample after an empty buffer reached the device (Rust cpal callback). Needs the rebuilt `maya_audio`; absent otherwise |
 | `stream_end` | LLM → TTS loop finished |
 
 `TTFA_written` = `first_written − speech_end`. This is when the first audio reaches the ring buffer. It is **not** when it is heard; output-device latency comes after it.
+
+`TTFA_audible` = `audible − speech_end`. The Rust callback estimates `audible` as: callback time + the frame's offset in the buffer + cpal's playback-vs-callback estimate. That last term may be 0 on some backends, and the hardware's own DAC latency is not included. Each turn's record is written about 1 s after the turn ends (`MAYA_TIMING_SETTLE_S`), so a short reply has time to start playing. If the next turn starts sooner than that, `audible` is left out for the earlier turn instead of being guessed.
 
 ### Two limits to state when you report numbers
 

@@ -53,8 +53,9 @@
  *   [COPYRIGHT-5] AudioEngine struct composition (fields + lifecycle design)
  */
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Instant;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use numpy::PyReadonlyArray1;
@@ -96,6 +97,12 @@ struct AudioEngine {
     /// Shared mute flag between Python (clear_buffer) and the cpal audio thread.
     /// When set: callback drains ring buffer silently, clears flag when empty.
     mute_flag: Arc<AtomicBool>,
+    /// Latency measurement: reference point for the ns timestamps below.
+    clock_origin: Instant,
+    /// Latency measurement: ns since clock_origin at which the first non-muted
+    /// sample after an empty buffer reached the device. 0 = not recorded since
+    /// the last arm_audible(). Written by the cpal callback, read by Python.
+    audible_ns: Arc<AtomicU64>,
 }
 
 #[pymethods]
@@ -110,6 +117,8 @@ impl AudioEngine {
             resampler: None,
             resampler_input_rate: 0,
             mute_flag: Arc::new(AtomicBool::new(false)),
+            clock_origin: Instant::now(),
+            audible_ns: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -162,6 +171,13 @@ impl AudioEngine {
         // Clone the mute flag for use in the callback (the callback owns this clone).
         let mute_flag_cb = Arc::clone(&self.mute_flag);
 
+        // Latency measurement state owned by the callback. `was_empty` starts
+        // true so the very first sound after start() counts as an onset.
+        let audible_cb = Arc::clone(&self.audible_ns);
+        let clock_origin = self.clock_origin;
+        let frame_ns = 1_000_000_000u64 / (self.device_sample_rate.max(1) as u64);
+        let mut was_empty = true;
+
         // [COPYRIGHT-2] Original interrupt-drain algorithm:
         // The pattern of (a) setting a shared AtomicBool mute flag from Python,
         // (b) continuing to pop and discard samples in the cpal callback while muted,
@@ -172,11 +188,11 @@ impl AudioEngine {
         let output_stream = output_device
             .build_output_stream(
                 &output_config,
-                move |data: &mut [f32], _: &cpal::OutputCallbackInfo| {
+                move |data: &mut [f32], info: &cpal::OutputCallbackInfo| {
                     let muted = mute_flag_cb.load(Ordering::Acquire);
                     let mut all_pops_empty = true;
 
-                    for frame in data.chunks_mut(channels) {
+                    for (frame_idx, frame) in data.chunks_mut(channels).enumerate() {
                         // Mono→multi-channel: duplicate the same sample across all channels
                         let sample_value = match consumer.pop() {
                             Some(v) => {
@@ -184,10 +200,35 @@ impl AudioEngine {
                                 if muted {
                                     0.0
                                 } else {
+                                    if was_empty {
+                                        was_empty = false;
+                                        // Latency measurement: estimate when this frame
+                                        // leaves the device = now + its offset in this
+                                        // buffer + cpal's playback-vs-callback estimate
+                                        // (may be 0 on some backends). Only the first
+                                        // onset after arm_audible() is kept (CAS on 0).
+                                        let ts = info.timestamp();
+                                        let device_ns = ts
+                                            .playback
+                                            .duration_since(&ts.callback)
+                                            .map_or(0, |d| d.as_nanos() as u64);
+                                        let onset_ns = (clock_origin.elapsed().as_nanos() as u64)
+                                            + (frame_idx as u64) * frame_ns
+                                            + device_ns;
+                                        let _ = audible_cb.compare_exchange(
+                                            0,
+                                            onset_ns.max(1),
+                                            Ordering::AcqRel,
+                                            Ordering::Relaxed,
+                                        );
+                                    }
                                     v
                                 }
                             }
-                            None => 0.0,
+                            None => {
+                                was_empty = true;
+                                0.0
+                            }
                         };
                         for sample in frame.iter_mut() {
                             *sample = sample_value;
@@ -398,6 +439,27 @@ impl AudioEngine {
     /// Python can call this to verify resampling is configured correctly.
     fn device_sample_rate(&self) -> u32 {
         self.device_sample_rate
+    }
+
+    /// Latency measurement: forget the last audible onset so the next one is
+    /// recorded. Call before writing the first chunk of a reply.
+    fn arm_audible(&self) {
+        self.audible_ns.store(0, Ordering::Release);
+    }
+
+    /// Latency measurement: ns (since the engine's clock origin) of the first
+    /// audible sample after the last arm_audible(), or None if none yet.
+    fn audible_ns(&self) -> Option<u64> {
+        match self.audible_ns.load(Ordering::Acquire) {
+            0 => None,
+            ns => Some(ns),
+        }
+    }
+
+    /// Latency measurement: ns elapsed since the engine's clock origin, now.
+    /// Python pairs this with time.perf_counter() to convert audible_ns().
+    fn audio_clock_ns(&self) -> u64 {
+        self.clock_origin.elapsed().as_nanos() as u64
     }
 
     /// Stops the output stream and releases hardware resources.
