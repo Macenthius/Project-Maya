@@ -96,6 +96,11 @@ class STTConfig(BaseModel):
     # beam_size=1 maximises speed; accuracy loss is negligible for conversation
     beam_size: int = 1
     language: str = "en"
+    # Unload STT after every transcription? auto = only when it may be on the
+    # GPU (device != cpu), to keep VRAM free for the LLM. On CPU, unloading
+    # just forces a model reload next turn. always/never force either way
+    # (for A/B latency tests). See stt_unload_each_turn().
+    unload_each_turn: str = os.environ.get("MAYA_STT_UNLOAD_EACH_TURN", "auto")
 
 
 class LLMConfig(BaseModel):
@@ -209,3 +214,28 @@ def missing_model_files(cfg: AppConfig = settings) -> dict[str, str]:
         "tts_voices": cfg.tts.voices_path,
     }
     return {name: path for name, path in expected.items() if not Path(path).is_file()}
+
+
+# Accepted spellings for MAYA_STT_UNLOAD_EACH_TURN.
+_STT_UNLOAD_ALWAYS = {"always", "1", "true", "yes", "on"}
+_STT_UNLOAD_NEVER = {"never", "0", "false", "no", "off"}
+
+
+def stt_unload_each_turn(mode: str, device: str) -> bool:
+    """Decide whether STT is unloaded after every transcription.
+
+    Args:
+        mode: "auto", "always" or "never" (also 1/0, true/false). Unknown
+            values are treated as "auto".
+        device: faster-whisper device ("cpu", "cuda", "auto", ...).
+
+    Returns:
+        True to unload each turn. In auto mode: True unless device is "cpu",
+        because only a GPU-resident STT competes with the LLM for VRAM.
+    """
+    m = mode.strip().lower()
+    if m in _STT_UNLOAD_ALWAYS:
+        return True
+    if m in _STT_UNLOAD_NEVER:
+        return False
+    return device.strip().lower() != "cpu"

@@ -79,6 +79,22 @@ The server appends one JSON line per turn to `logs/turns.jsonl`. The `logs/` fol
    python maya_core\scripts\summarize_turns.py
    ```
 
+## A/B test: STT unload each turn vs. keep loaded
+
+STT runs on the CPU by default. `MAYA_STT_UNLOAD_EACH_TURN` controls whether it is unloaded after every transcription:
+
+| Value | Behaviour |
+|---|---|
+| `auto` (default) | Unload only if `MAYA_STT_DEVICE` is not `cpu`. On CPU, STT stays loaded |
+| `always` | Old behaviour: unload every turn, and reload on the next turn (`stt_load` row) |
+| `never` | Never unload. Only safe on the GPU if STT and LLM fit together |
+
+At startup, the server logs the active mode. It is also written to the header as `stt_unload_mode` (`unload_each_turn` or `keep_loaded`), and the summary groups turns by it. So both runs can go into the same log:
+
+1. Set `MAYA_STT_UNLOAD_EACH_TURN=always`, start the server, and record 1 cold + 30 warm turns. Stop the server.
+2. Set `MAYA_STT_UNLOAD_EACH_TURN=auto` (or unset it), start the server, and record 1 cold + 30 warm turns. Stop the server.
+3. Run `python maya_core\scripts\summarize_turns.py`. Compare the `stt_load`, `stt_unload` and `TTFA_*` rows of the two groups.
+
 ## How to read the summary
 
 - Turns are grouped by run settings, then split into **WARM** and **COLD**. COLD = the first turn after start, or any turn that loaded the LLM.

@@ -11,6 +11,7 @@ import time
 from pathlib import Path
 
 import numpy as np
+import pytest
 
 from src.timing import AudibleProbe, TurnLog, TurnTimer, VramReader
 from tests.conftest import pcm_bytes
@@ -170,14 +171,17 @@ def _wait_for_lines(path: Path, n: int, timeout_s: float = 3.0) -> list[dict]:
 
 
 class TestTurnRecordEndToEnd:
+    @pytest.mark.parametrize("unload_each_turn", [False, True])
     def test_full_turn_writes_record_without_transcript_text(
-        self, test_app, mock_stt_service, monkeypatch, tmp_path
+        self, test_app, mock_stt_service, monkeypatch, tmp_path, unload_each_turn
     ):
         import src.main as main_module  # noqa: PLC0415 — imported after mocks
 
         client, mock_vad = test_app
         log_path = tmp_path / "turns.jsonl"
         monkeypatch.setattr(main_module, "turn_log", TurnLog(log_path))
+        # Step 3: STT unload per turn is a setting (auto keeps a CPU STT loaded).
+        monkeypatch.setattr(main_module, "_stt_unload_each_turn", unload_each_turn)
 
         chunk = pcm_bytes(np.full(512, 0.1, dtype=np.float32))
         with client.websocket_connect("/ws") as ws:
@@ -209,14 +213,19 @@ class TestTurnRecordEndToEnd:
         assert record["values"]["audio_s"] == round(4 * 512 / 16000, 3)
         assert record["values"]["tts_first_audio_s"] == round(2400 / 24000, 3)
         assert record["values"]["sentences"] == 2
+        assert record["values"]["stt_unloaded"] is unload_each_turn
+        assert mock_stt_service.unload.called is unload_each_turn
 
         m = record["marks_ms"]
+        unload_marks = ["stt_unload_start", "stt_unload_end"]
         ordered = [
             "speech_end", "lock_acquired", "stt_start", "stt_end",
-            "stt_unload_start", "stt_unload_end", "llm_stream_start",
+            *(unload_marks if unload_each_turn else []), "llm_stream_start",
             "first_sentence", "tts_first_start", "tts_first_end",
             "first_enqueued", "first_written", "stream_end",
         ]
+        if not unload_each_turn:
+            assert not any(name in m for name in unload_marks)
         missing = [name for name in ordered if name not in m]
         assert not missing, f"missing marks: {missing}"
         times = [m[name] for name in ordered if name != "stream_end"]

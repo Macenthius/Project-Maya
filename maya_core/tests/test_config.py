@@ -61,3 +61,25 @@ class TestMissingModelFiles:
         for name in ("llm.gguf", "tts.onnx", "voices.bin"):
             (tmp_path / name).write_bytes(b"x")
         assert missing_model_files(self._cfg(tmp_path)) == {}
+
+
+class TestSttUnloadEachTurn:
+    """MAYA_STT_UNLOAD_EACH_TURN decision (audit F5)."""
+
+    @pytest.mark.parametrize(
+        ("mode", "device", "expected"),
+        [
+            ("auto", "cpu", False),   # CPU STT holds no VRAM: keep it loaded
+            ("auto", "cuda", True),   # GPU STT must make room for the LLM
+            ("auto", "auto", True),   # faster-whisper "auto" may pick the GPU
+            ("AUTO", " CPU ", False),
+            ("always", "cpu", True),  # forces the old behaviour for A/B tests
+            ("1", "cpu", True),
+            ("never", "cuda", False),
+            ("false", "cuda", False),
+            ("bogus", "cpu", False),  # unknown value -> auto
+            ("bogus", "cuda", True),
+        ],
+    )
+    def test_mode_and_device(self, mode: str, device: str, expected: bool) -> None:
+        assert config.stt_unload_each_turn(mode, device) is expected

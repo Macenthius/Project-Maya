@@ -20,10 +20,10 @@ WebSocket Protocol:
                {"type": "error",      "msg": str}        — non-fatal error notice
 
 VRAM Protocol (sequential GPU loading on RTX 4050, 6GB):
-  Listening phase: STT model on GPU (~500 MB)
-  On speech_end: unload STT → load LLM (~4.83 GB peak)
-  LLM streams → TTS runs on CPU (~0 VRAM)
-  After response: LLM stays loaded, STT lazy-reloads on next speech end
+  STT runs on CPU by default (no VRAM) and stays loaded between turns.
+  If MAYA_STT_DEVICE=cuda (~500 MB): on speech_end, unload STT → load LLM
+  (~4.83 GB peak); STT lazy-reloads on the next speech end.
+  LLM streams → TTS runs on CPU (~0 VRAM). LLM stays loaded after a response.
 
 Interrupt Protocol:
   If the user speaks while Maya is responding, an interrupt_event is set.
@@ -51,7 +51,7 @@ import uvicorn
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 
-from src.config import MODELS_DIR, missing_model_files, settings
+from src.config import MODELS_DIR, missing_model_files, settings, stt_unload_each_turn
 from src.exceptions import AudioPipelineError, LLMError, MayaError, ModelNotLoadedError
 from src.model.vad import VADEngine
 from src.services.audio_service import _RUST_AUDIO_AVAILABLE, AudioService
@@ -97,6 +97,10 @@ audible_probe = AudibleProbe()
 # Delay before reading the Rust "audible" timestamp; 0 unless the Rust engine
 # is in use (set in lifespan), so tests write their records immediately.
 _timing_settle_s: float = 0.0
+# STT lifecycle per turn (MAYA_STT_UNLOAD_EACH_TURN, default auto): unload
+# after every transcription only when STT may be on the GPU. On CPU it stays
+# loaded — unloading would only add a reload to every turn.
+_stt_unload_each_turn: bool = stt_unload_each_turn(settings.stt.unload_each_turn, settings.stt.device)
 # Turns that reached the pipeline since server start. Turn 1 is "cold".
 _turns_started: int = 0
 
@@ -206,11 +210,22 @@ async def lifespan(app: FastAPI):
         logger.error("TTS pre-load failed (non-fatal): %s", exc)
 
     try:
-        logger.info("Pre-loading STT model (GPU, ~500MB VRAM)...")
+        logger.info(
+            "Pre-loading STT model (device=%s, compute=%s)...",
+            settings.stt.device,
+            settings.stt.compute_type,
+        )
         stt_service.load()
-        logger.info("STT loaded. Device VRAM: ~500 MB.")
+        logger.info("STT loaded.")
     except ModelNotLoadedError as exc:
         logger.error("STT pre-load failed (non-fatal): %s", exc)
+
+    logger.info(
+        "STT unload mode: %s (MAYA_STT_UNLOAD_EACH_TURN=%s, device=%s).",
+        "unload after every turn" if _stt_unload_each_turn else "keep loaded between turns",
+        settings.stt.unload_each_turn,
+        settings.stt.device,
+    )
 
     # Latency logging: one header line per server start, then one line per turn.
     vram_reader = VramReader(gpu_index=settings.timing.gpu_index)
@@ -243,6 +258,8 @@ def _timing_header() -> dict:
         "stt_model": settings.stt.model_size,
         "stt_device": settings.stt.device,
         "stt_compute_type": settings.stt.compute_type,
+        "stt_unload_setting": settings.stt.unload_each_turn,
+        "stt_unload_mode": "unload_each_turn" if _stt_unload_each_turn else "keep_loaded",
         "llm_model_file": Path(settings.llm.model_path).name,
         "llm_n_gpu_layers": settings.llm.n_gpu_layers,
         "llm_n_ctx": settings.llm.n_ctx,
@@ -452,11 +469,13 @@ async def _run_turn(
       - assistant turn appended after TTS completes (or interrupt)
 
     VRAM protocol (n_ctx=2048, RTX 4050 6 GB):
-      Phase 1 — STT:  load STT (~500 MB). If LLM is already resident (~4.3 GB)
-                      from a prior turn, coexistence during the STT load peaks
-                      at ~5.15 GB — within the 6 GB budget with n_ctx=2048.
-      Transition:     STT is unconditionally unloaded before LLM inference.
-      Phase 2 — LLM:  up to ~4.3 GB. STT is guaranteed absent.
+      Phase 1 — STT:  on CUDA, load STT (~500 MB). If LLM is already resident
+                      (~4.3 GB) from a prior turn, coexistence during the STT load
+                      peaks at ~5.15 GB — within the 6 GB budget with n_ctx=2048.
+                      On CPU (default), STT uses no VRAM and stays loaded.
+      Transition:     STT is unloaded before LLM inference when it may be on the
+                      GPU (MAYA_STT_UNLOAD_EACH_TURN, see config.stt_unload_each_turn).
+      Phase 2 — LLM:  up to ~4.3 GB. A GPU STT is guaranteed absent.
       Phase 3 — TTS:  CPU-only (kokoro-onnx); VRAM unchanged at ~4.3 GB.
 
     Args:
@@ -497,7 +516,7 @@ async def _run_turn(
         timer.vram("lock_acquired")
 
         # ------------------------------------------------------------------
-        # PHASE 1: STT (GPU, ~500 MB)
+        # PHASE 1: STT (CPU by default; ~500 MB VRAM if MAYA_STT_DEVICE=cuda)
         # ------------------------------------------------------------------
         await _send_json(ws, {"type": "status", "msg": "Transcribing..."})
 
@@ -554,16 +573,19 @@ async def _run_turn(
         logger.info("User said: '%s'", user_text[:80])
 
         # ------------------------------------------------------------------
-        # TRANSITION: unconditional STT unload, awaited to completion.
-        # torch.cuda.empty_cache() + gc.collect() run in the executor so the
-        # event loop stays free during the synchronous CUDA/GC calls.
-        # VRAM freed: ~500 MB. STT and LLM are now guaranteed non-overlapping.
+        # TRANSITION: unload STT before the LLM when it may be on the GPU,
+        # awaited to completion. torch.cuda.empty_cache() + gc.collect() run in
+        # the executor so the event loop stays free during the synchronous
+        # CUDA/GC calls. On CPU (auto mode) STT stays loaded: it holds no VRAM,
+        # and unloading would add a model reload to the next turn.
         # ------------------------------------------------------------------
-        timer.mark("stt_unload_start")
-        await loop.run_in_executor(_executor, stt_service.unload)
-        timer.mark("stt_unload_end")
-        timer.vram("stt_unloaded")
-        logger.info("STT unloaded. VRAM cleared for LLM inference (~4.3 GB budget).")
+        timer.set("stt_unloaded", _stt_unload_each_turn)
+        if _stt_unload_each_turn:
+            timer.mark("stt_unload_start")
+            await loop.run_in_executor(_executor, stt_service.unload)
+            timer.mark("stt_unload_end")
+            timer.vram("stt_unloaded")
+            logger.info("STT unloaded before LLM inference (device=%s).", settings.stt.device)
 
         # ------------------------------------------------------------------
         # PHASE 2 + 3: LLM (GPU, ~4.3 GB) → TTS (CPU) → speaker

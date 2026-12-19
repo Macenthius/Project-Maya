@@ -5,11 +5,11 @@ Sample rate contract:
   Input:  float32 numpy array at 16,000 Hz (from browser mic via WebSocket)
   Output: str — transcribed English text
 
-VRAM budget: ~500 MB (small model, int8_float16 quantisation on CUDA)
+VRAM budget: ~500 MB on CUDA (small model, int8_float16); none on CPU (default).
 
-Sequential GPU protocol:
-  This service must be unloaded (unload()) before the LLM is loaded.
-  Call load() again after the LLM has been unloaded if STT is needed.
+Sequential GPU protocol (CUDA only):
+  A GPU-resident STT must be unloaded (unload()) before the LLM runs; main.py
+  does this per MAYA_STT_UNLOAD_EACH_TURN. On CPU it can stay loaded.
 """
 
 import gc
@@ -65,9 +65,9 @@ class STTService:
     # ------------------------------------------------------------------
 
     def load(self) -> None:
-        """Load the Whisper model onto GPU.
+        """Load the Whisper model on the configured device.
 
-        VRAM: ~500 MB (small, int8_float16)
+        VRAM: ~500 MB on cuda (small, int8_float16); none on cpu (RAM instead).
         Idempotent — safe to call if already loaded.
         """
         if self._model is not None:
@@ -87,7 +87,7 @@ class STTService:
                 device=self._device,
                 compute_type=self._compute_type,
             )
-            logger.info("faster-whisper loaded. VRAM usage: ~500 MB.")
+            logger.info("faster-whisper loaded on %s.", self._device)
         except ImportError as exc:
             raise ModelNotLoadedError(
                 "faster-whisper not installed. Run: pip install faster-whisper"
@@ -98,9 +98,9 @@ class STTService:
             ) from exc
 
     def unload(self) -> None:
-        """Unload the model and free GPU memory.
+        """Unload the model and free its memory (VRAM if it was on cuda).
 
-        Call this before loading the LLM to free VRAM.
+        main.py calls this before LLM inference when STT may be on the GPU.
         """
         if self._model is not None:
             del self._model
@@ -111,7 +111,7 @@ class STTService:
             except ImportError:
                 pass
             gc.collect()
-            logger.info("STT model unloaded. VRAM freed.")
+            logger.info("STT model unloaded (device=%s).", self._device)
 
     @property
     def is_loaded(self) -> bool:
