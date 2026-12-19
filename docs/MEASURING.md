@@ -1,0 +1,94 @@
+# Measuring Maya's latency and VRAM
+
+This guide explains how to collect real numbers from a live session.
+The repo contains **no measured results yet**. Any number you publish should come from a run like the one below, with its log file kept.
+
+## What gets recorded
+
+The server appends one JSON line per turn to `logs/turns.jsonl`. The `logs/` folder is git-ignored.
+
+- One `header` line per server start. It records Python/OS, STT model, device and compute type, LLM file name, `n_gpu_layers`, `n_ctx`, TTS file and voice, Rust audio on/off, device sample rate, and GPU name, driver and total memory.
+- One `turn` line per utterance:
+  - `marks_ms`: milliseconds since VAD reported end of speech (`speech_end` = 0).
+  - `values`: status, utterance length, token count, tokens/s, first TTS chunk length, and similar.
+  - `vram_mb`: VRAM in use at each phase boundary.
+
+**Privacy:** records contain IDs, timestamps, lengths and counts only. They never contain transcript text or audio.
+
+| Mark | Where it is taken |
+|---|---|
+| `speech_end` | VAD reports end of speech (`main.py`, websocket loop) |
+| `lock_acquired` | Pipeline starts (inference lock taken) |
+| `stt_load_start/end` | Only on turns that (re)load STT |
+| `stt_start/end` | `faster-whisper` transcribe |
+| `stt_unload_start/end` | Only on turns that unload STT |
+| `llm_load_start/end` | Only on the turn that loads the LLM (cold) |
+| `llm_stream_start` | `generate_stream()` called |
+| `llm_first_token` / `llm_last_token` | First / last streamed token with content |
+| `first_sentence` | First sentence out of the LLM stream |
+| `tts_first_start/end` | Kokoro synthesis of the first sentence |
+| `first_enqueued` | First audio chunk handed to `AudioService` |
+| `first_written` | Rust engine finished resample + ring-buffer push |
+| `stream_end` | LLM → TTS loop finished |
+
+`TTFA_written` = `first_written − speech_end`. This is when the first audio reaches the ring buffer. It is **not** when it is heard; output-device latency comes after it.
+
+### Two limits to state when you report numbers
+
+- **`speech_end` is later than the real end of your speech.** Silero waits for a short stretch of silence before it reports "end". So `speech_end` happens a bit after you actually stop talking, and every number here starts from the VAD decision. Only the external recording described below captures the full delay.
+- **VRAM readings are taken at phase boundaries, not continuously.** They can miss short peaks inside a phase. For a true peak, also run this in a second terminal during the session:
+
+  ```
+  nvidia-smi --query-gpu=timestamp,memory.used --format=csv -lms 100 > logs\nvidia_smi.csv
+  ```
+
+## Setup (once)
+
+1. Download the models: `python maya_core\scripts\download_model.py`. Files go to `<repo>\models\`. Set `MAYA_MODELS_DIR` to use another folder. At startup, the server log lists any missing file and the exact path it checked.
+2. For VRAM readings, install the optional NVML binding in the venv: `pip install nvidia-ml-py`. Without it, VRAM fields are `null` and everything else still works.
+3. Timing logging is on by default. Settings:
+
+   | Variable | Effect |
+   |---|---|
+   | `MAYA_TIMING=0` | Turns the log file off |
+   | `MAYA_TIMING_LOG=<path>` | Writes the log to another file |
+   | `MAYA_GPU_INDEX=<n>` | Chooses the NVML GPU |
+
+## How to record 30 warm turns
+
+1. Start from a clean log, so the summary only shows this run: move or delete `logs\turns.jsonl`.
+2. Start the backend from the repo root:
+
+   ```
+   .venv\Scripts\activate
+   cd maya_core
+   python -m src.main
+   ```
+
+   Then start the UI (`cd maya_ui && npm run dev`) and open `http://localhost:5173`. Or use `start_maya.bat` to start both.
+3. Use **headphones**. Maya's voice plays from this machine's speaker, and the browser's echo cancellation cannot remove it. Without headphones, Maya can hear herself and the turns become invalid.
+4. Say one short sentence and wait for Maya to finish. Turn 1 is reported separately as COLD, because it pays the LLM load.
+5. Do **31 turns**: 1 cold + 30 warm. Keep the sentences similar in length (about 3–6 s) and wait for each reply to finish. Do not interrupt.
+6. Stop the server (Ctrl+C).
+7. Summarise:
+
+   ```
+   python maya_core\scripts\summarize_turns.py
+   ```
+
+## How to read the summary
+
+- Turns are grouped by run settings, then split into **WARM** and **COLD**. COLD = the first turn after start, or any turn that loaded the LLM.
+- Only turns with status `ok` or `interrupted` count toward latency. The `statuses` line shows everything else (for example `discarded_short`, `empty_transcript`).
+- Each row shows `n`, `p50` and `p90` in milliseconds, unless the label says otherwise.
+- Rows with too few turns (n < 20) are not reliable for p90.
+- Report p50 and p90 with `n`, the hardware from the header, and how `speech_end` is defined. For example: "TTFA (VAD end → first audio written), p50 X ms / p90 Y ms, n = 30 warm turns, RTX 4050 Laptop, STT on CPU".
+
+## The gold standard: an external recording
+
+Internal timestamps cannot see device output latency or the VAD silence wait. To check the true end-to-end delay:
+
+1. Record your voice and the playback together with an external recorder, such as a phone placed between your mouth and the speaker.
+2. Use speakers for this test only, or a mic near the headphone cup.
+3. For 20 or more turns, measure on the waveform from the end of your speech to the start of Maya's voice.
+4. Compare this with `TTFA_written` from the same session. The difference is VAD wait + output latency.

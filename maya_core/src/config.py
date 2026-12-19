@@ -141,6 +141,20 @@ class TTSConfig(BaseModel):
     lang: str = "en-us"
 
 
+class TimingConfig(BaseModel):
+    """Per-turn latency logging (see src/timing.py and docs/MEASURING.md).
+
+    One JSON line per turn is appended to log_path. Records contain only IDs,
+    timestamps, lengths and counts — never transcript text.
+    """
+
+    # MAYA_TIMING=0 turns the log file off (marks are still taken; they are cheap).
+    enabled: bool = os.environ.get("MAYA_TIMING", "1") != "0"
+    log_path: str = os.environ.get("MAYA_TIMING_LOG", str(REPO_ROOT / "logs" / "turns.jsonl"))
+    # NVML device index used for VRAM readings (pynvml is optional).
+    gpu_index: int = int(os.environ.get("MAYA_GPU_INDEX", "0"))
+
+
 class AppConfig(BaseModel):
     """Top-level application configuration."""
 
@@ -149,6 +163,7 @@ class AppConfig(BaseModel):
     stt: STTConfig = STTConfig()
     llm: LLMConfig = LLMConfig()
     tts: TTSConfig = TTSConfig()
+    timing: TimingConfig = TimingConfig()
     websocket_port: int = int(os.environ.get("MAYA_PORT", "8000"))
     host: str = os.environ.get("MAYA_HOST", "0.0.0.0")
     # Log level: DEBUG for development, INFO for production

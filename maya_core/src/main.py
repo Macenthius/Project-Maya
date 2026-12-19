@@ -38,10 +38,13 @@ import asyncio
 import json
 import logging
 import os
+import platform
 import sys
 import threading
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 import numpy as np
 import uvicorn
@@ -51,10 +54,11 @@ from fastapi.middleware.cors import CORSMiddleware
 from src.config import MODELS_DIR, missing_model_files, settings
 from src.exceptions import AudioPipelineError, LLMError, MayaError, ModelNotLoadedError
 from src.model.vad import VADEngine
-from src.services.audio_service import AudioService
+from src.services.audio_service import _RUST_AUDIO_AVAILABLE, AudioService
 from src.services.llm_service import LLMService
 from src.services.stt_service import STTService
 from src.services.tts_service import TTSService
+from src.timing import TurnLog, TurnTimer, VramReader
 
 # ---------------------------------------------------------------------------
 # Logging
@@ -84,6 +88,13 @@ vad_engine_factory: type  # We construct a per-session VADEngine
 stt_service: STTService
 llm_service: LLMService
 tts_service: TTSService
+
+# Latency logging (src/timing.py). No-op defaults so tests and imports never
+# touch NVML or the log file; lifespan swaps in the real ones.
+vram_reader: VramReader = VramReader(enabled=False)
+turn_log: TurnLog = TurnLog(None, enabled=False)
+# Turns that reached the pipeline since server start. Turn 1 is "cold".
+_turns_started: int = 0
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -130,6 +141,7 @@ _active_connections: dict[str, int] = {}
 async def lifespan(app: FastAPI):
     """Application lifespan: initialise and teardown all services."""
     global audio_service, vad_engine_factory, stt_service, llm_service, tts_service
+    global vram_reader, turn_log
 
     logger.info("=" * 60)
     logger.info("Initialising Maya Core (STT + LLM + TTS pipeline)...")
@@ -196,6 +208,13 @@ async def lifespan(app: FastAPI):
     except ModelNotLoadedError as exc:
         logger.error("STT pre-load failed (non-fatal): %s", exc)
 
+    # Latency logging: one header line per server start, then one line per turn.
+    vram_reader = VramReader(gpu_index=settings.timing.gpu_index)
+    turn_log = TurnLog(Path(settings.timing.log_path), enabled=settings.timing.enabled)
+    if turn_log.enabled:
+        logger.info("Per-turn timing log: %s", turn_log.path)
+    turn_log.write_header(_timing_header())
+
     logger.info("Maya Core ready. Listening on ws://%s:%d/ws", settings.host, settings.websocket_port)
     yield
 
@@ -205,6 +224,32 @@ async def lifespan(app: FastAPI):
     llm_service.unload()
     tts_service.unload()
     logger.info("Shutdown complete.")
+
+
+def _timing_header() -> dict:
+    """Describe this server run for the timing log (no user data, file names only).
+
+    Written once per start so every turn can be tied to the exact devices,
+    models and GPU it ran on.
+    """
+    return {
+        "python": platform.python_version(),
+        "os": platform.platform(),
+        "stt_model": settings.stt.model_size,
+        "stt_device": settings.stt.device,
+        "stt_compute_type": settings.stt.compute_type,
+        "llm_model_file": Path(settings.llm.model_path).name,
+        "llm_n_gpu_layers": settings.llm.n_gpu_layers,
+        "llm_n_ctx": settings.llm.n_ctx,
+        "llm_max_tokens": settings.llm.max_tokens,
+        "tts_model_file": Path(settings.tts.model_path).name,
+        "tts_voice": settings.tts.voice,
+        "rust_audio": _RUST_AUDIO_AVAILABLE,
+        "device_sample_rate": audio_service.device_sample_rate,
+        "nvml": vram_reader.available,
+        "vram_mb_at_start": vram_reader.used_mb(),
+        **vram_reader.gpu_info(),
+    }
 
 
 app = FastAPI(title="Maya Core", version="2.0.0", lifespan=lifespan)
@@ -305,12 +350,75 @@ def _sanitize_user_text(text: str) -> str:
     return text
 
 
+def _record_llm_stats(timer: TurnTimer, stats: dict[str, float]) -> None:
+    """Copy LLM stream stats (token times and count) into the turn record.
+
+    tokens/s uses the span from first to last token, so it measures
+    generation speed only (first-token latency is reported separately).
+    """
+    n_tokens = int(stats.get("n_tokens", 0))
+    timer.set("llm_tokens", n_tokens)
+    first, last = stats.get("first_token"), stats.get("last_token")
+    if first is not None:
+        timer.mark_at("llm_first_token", first)
+    if last is not None:
+        timer.mark_at("llm_last_token", last)
+    if first is not None and last is not None and n_tokens > 1 and last > first:
+        timer.set("llm_tokens_per_s", round((n_tokens - 1) / (last - first), 1))
+
+
+def _finish_turn_timing(timer: TurnTimer) -> None:
+    """Write the turn's timing record once its queued audio writes are done.
+
+    Queued on the audio thread so it runs after every write of this turn
+    (FIFO); that guarantees the "first_written" mark is already set.
+    """
+    if timer.value("status") is None:
+        timer.set("status", "unknown")
+    audio_service.run_on_audio_thread(lambda _engine: turn_log.write(timer.to_record()))
+
+
 async def _handle_speech_end(
     ws: WebSocket,
     speech_buffer: list[np.ndarray],
     session_history: list[dict[str, str]],
     interrupt_event: threading.Event,
     voice: str,
+    timer: TurnTimer | None = None,
+) -> None:
+    """Run one turn and always write its timing record, whatever the outcome.
+
+    Args:
+        ws: Active WebSocket connection.
+        speech_buffer: List of float32 chunks from the VAD window.
+        session_history: Per-session conversation history (mutated in-place).
+        interrupt_event: Set by the VAD loop when the user speaks during playback.
+        voice: Kokoro voice preset for TTS synthesis.
+        timer: Per-turn timing marks, started at VAD speech end.
+    """
+    timer = timer or TurnTimer("nosession", 0)
+    try:
+        await _run_turn(ws, speech_buffer, session_history, interrupt_event, voice, timer)
+    except asyncio.CancelledError:
+        timer.set("status", "cancelled")
+        raise
+    except Exception:
+        timer.set("status", "error")
+        raise
+    finally:
+        try:
+            _finish_turn_timing(timer)
+        except Exception:
+            logger.warning("Could not finalise turn timing — continuing.", exc_info=True)
+
+
+async def _run_turn(
+    ws: WebSocket,
+    speech_buffer: list[np.ndarray],
+    session_history: list[dict[str, str]],
+    interrupt_event: threading.Event,
+    voice: str,
+    timer: TurnTimer,
 ) -> None:
     """Full STT → LLM → TTS pipeline for a completed speech segment.
 
@@ -337,12 +445,17 @@ async def _handle_speech_end(
         session_history: Per-session conversation history (mutated in-place).
         interrupt_event: Set by the VAD loop when the user speaks during playback.
         voice: Kokoro voice preset for TTS synthesis (captured at speech-end time).
+        timer: Per-turn timing record. Marks and counts only — never text.
     """
+    global _turns_started
+
     if not speech_buffer:
+        timer.set("status", "empty")
         return
 
     # Discard utterances that are too short to contain real speech.
     if len(speech_buffer) < MIN_SPEECH_BUFFER_CHUNKS:
+        timer.set("status", "discarded_short")
         logger.debug(
             "VAD: utterance too short (%d chunks, ~%dms) — discarding.",
             len(speech_buffer),
@@ -358,6 +471,10 @@ async def _handle_speech_end(
     async with inference_lock:
         # We are now the active pipeline. Reset so future speech can interrupt us.
         interrupt_event.clear()
+        timer.mark("lock_acquired")
+        _turns_started += 1
+        timer.set("server_turn", _turns_started)  # 1 = first turn since server start
+        timer.vram("lock_acquired")
 
         # ------------------------------------------------------------------
         # PHASE 1: STT (GPU, ~500 MB)
@@ -365,16 +482,23 @@ async def _handle_speech_end(
         await _send_json(ws, {"type": "status", "msg": "Transcribing..."})
 
         audio = np.concatenate(speech_buffer)
+        timer.set("audio_s", round(audio.size / settings.audio.input_sample_rate, 3))
 
+        timer.set("stt_loaded_this_turn", not stt_service.is_loaded)
         if not stt_service.is_loaded:
+            timer.mark("stt_load_start")
             try:
                 await loop.run_in_executor(_executor, stt_service.load)
             except ModelNotLoadedError as exc:
                 logger.error("STT load failed: %s", exc)
+                timer.set("status", "stt_load_failed")
                 await _send_json(ws, {"type": "error", "msg": "Couldn't load speech recognition. Please try again."})
                 await _send_json(ws, {"type": "status", "msg": "Listening..."})
                 return
+            timer.mark("stt_load_end")
+            timer.vram("stt_loaded")
 
+        timer.mark("stt_start")
         try:
             user_text: str = await loop.run_in_executor(
                 _executor,
@@ -384,12 +508,18 @@ async def _handle_speech_end(
             )
         except (ModelNotLoadedError, AudioPipelineError) as exc:
             logger.error("STT failed: %s", exc)
+            timer.set("status", "stt_failed")
             await _send_json(ws, {"type": "error", "msg": "Couldn't hear you clearly. Please try again."})
             await _send_json(ws, {"type": "status", "msg": "Listening..."})
             return
+        timer.mark("stt_end")
+        timer.vram("stt_done")
+        # Length only — the transcript text itself is never logged by timing.
+        timer.set("transcript_chars", len(user_text))
 
         if not user_text.strip():
             logger.info("STT returned empty transcript — likely background noise.")
+            timer.set("status", "empty_transcript")
             await _send_json(ws, {"type": "status", "msg": "Listening..."})
             return
 
@@ -409,7 +539,10 @@ async def _handle_speech_end(
         # event loop stays free during the synchronous CUDA/GC calls.
         # VRAM freed: ~500 MB. STT and LLM are now guaranteed non-overlapping.
         # ------------------------------------------------------------------
+        timer.mark("stt_unload_start")
         await loop.run_in_executor(_executor, stt_service.unload)
+        timer.mark("stt_unload_end")
+        timer.vram("stt_unloaded")
         logger.info("STT unloaded. VRAM cleared for LLM inference (~4.3 GB budget).")
 
         # ------------------------------------------------------------------
@@ -419,15 +552,20 @@ async def _handle_speech_end(
         # ------------------------------------------------------------------
         await _send_json(ws, {"type": "status", "msg": "Thinking..."})
 
+        timer.set("llm_cold_load", not llm_service.is_loaded)
         if not llm_service.is_loaded:
             await _send_json(ws, {"type": "status", "msg": "Loading..."})
+            timer.mark("llm_load_start")
             try:
                 await loop.run_in_executor(_executor, llm_service.load)
             except ModelNotLoadedError as exc:
                 logger.error("LLM load failed: %s", exc)
+                timer.set("status", "llm_load_failed")
                 await _send_json(ws, {"type": "error", "msg": "Could not load language model."})
                 await _send_json(ws, {"type": "status", "msg": "Listening..."})
                 return
+            timer.mark("llm_load_end")
+            timer.vram("llm_loaded")
 
         maya_full_response: list[str] = []
 
@@ -441,12 +579,19 @@ async def _handle_speech_end(
                 Number of sentences played to speaker.
             """
             sentences_played = 0
+            llm_stats: dict[str, float] = {}  # filled by generate_stream: token times + count
+            timer.mark("llm_stream_start")
+            timer.vram("stream_start")
             try:
-                for sentence in llm_service.generate_stream(user_text, session_history):
+                for sentence in llm_service.generate_stream(
+                    user_text, session_history, stats=llm_stats
+                ):
+                    timer.mark("first_sentence", once=True)
                     # Check interrupt flag before each TTS call.
                     # The flag is set by the VAD loop when the user speaks.
                     if interrupt_event.is_set():
                         logger.info("TTS stream interrupted by user speech — stopping early.")
+                        timer.set("interrupted", True)
                         # Drain the ring buffer so stale TTS audio stops playing immediately.
                         # The Rust callback will output silence until the buffer is empty.
                         audio_service.clear_buffer()
@@ -459,27 +604,57 @@ async def _handle_speech_end(
                     # voice is captured from _handle_speech_end's parameter
                     # at speech-end time, so mid-sentence voice changes are
                     # deferred to the next utterance (expected behaviour).
+                    is_first_tts = not timer.has("tts_first_start")
+                    if is_first_tts:
+                        timer.mark("tts_first_start")
                     audio_chunk = tts_service.synthesize(sentence, voice=voice)
+                    if is_first_tts:
+                        timer.mark("tts_first_end")
+                        timer.set("tts_first_samples", int(audio_chunk.size))
+                        timer.set(
+                            "tts_first_audio_s",
+                            round(audio_chunk.size / tts_service.sample_rate, 3),
+                        )
 
                     if audio_chunk.size > 0:
+                        # Only the first chunk is timed: that is what sets
+                        # time-to-first-audio. The callback runs on the audio thread.
+                        on_written = None
+                        if sentences_played == 0:
+                            on_written = lambda _n: timer.mark("first_written", once=True)  # noqa: E731
+                            timer.mark("first_enqueued")
                         # Pass 24 kHz audio to Rust; it resamples to device rate
                         audio_service.write_audio_chunk(
                             audio_chunk,
                             input_rate=tts_service.sample_rate,
+                            on_written=on_written,
                         )
                         sentences_played += 1
 
             except LLMError as exc:
                 logger.error("LLM stream error: %s", exc)
+                timer.set("llm_error", True)
             except AudioPipelineError as exc:
                 logger.error("TTS error: %s", exc)
+                timer.set("tts_error", True)
             except Exception:
                 logger.exception("Unexpected error in _stream_and_play")
+                timer.set("stream_error", True)
 
+            timer.mark("stream_end")
+            timer.vram("stream_end")
+            _record_llm_stats(timer, llm_stats)
+            timer.set("sentences", sentences_played)
             return sentences_played
 
         await _send_json(ws, {"type": "status", "msg": "Speaking..."})
         sentences_played = await loop.run_in_executor(_executor, _stream_and_play)
+
+        if timer.value("interrupted"):
+            timer.set("status", "interrupted")
+        else:
+            timer.set("status", "ok" if sentences_played > 0 else "no_output")
+        timer.set("response_chars", sum(len(s) for s in maya_full_response))  # length only
 
         if maya_full_response:
             full_text = " ".join(maya_full_response)
@@ -545,6 +720,11 @@ async def websocket_endpoint(websocket: WebSocket):
     #                            speech end arrives (last utterance wins).
     interrupt_event = threading.Event()
     pending_interrupt_task: asyncio.Task | None = None
+
+    # Timing IDs: a random short session ID (not derived from the client) and
+    # a per-session turn counter. Turn ID = "<session>-<n>".
+    session_id = uuid.uuid4().hex[:8]
+    session_turns = 0
 
     try:
         # Per-session VAD init is inside try so the finally always decrements
@@ -631,10 +811,15 @@ async def websocket_endpoint(websocket: WebSocket):
                 speech_buffer = [audio_chunk]
 
             elif speech_status and "end" in speech_status:
+                # t0 for time-to-first-audio: the moment VAD reports end of speech.
+                session_turns += 1
+                timer = TurnTimer(session_id, session_turns, vram_reader)
+                timer.mark("speech_end")
                 logger.info("VAD: speech end detected. %d chunks buffered.", len(speech_buffer))
                 is_speaking = False
                 captured_buffer = speech_buffer.copy()
                 speech_buffer = []
+                timer.set("utterance_chunks", len(captured_buffer))
 
                 # Cancel any stale interrupt task still waiting on the lock.
                 # Last speech end always wins — discard earlier intermediate utterances.
@@ -646,7 +831,7 @@ async def websocket_endpoint(websocket: WebSocket):
                 task = asyncio.create_task(
                     _handle_speech_end(
                         websocket, captured_buffer, session_history, interrupt_event,
-                        settings.tts.voice,
+                        settings.tts.voice, timer,
                     )
                 )
                 # Track tasks created while lock is held — they may need cancellation
@@ -663,9 +848,15 @@ async def websocket_endpoint(websocket: WebSocket):
                         "VAD safety: speech buffer exceeded %ds. Force-flushing.",
                         MAX_SPEECH_BUFFER_CHUNKS * 512 // 16000,
                     )
+                    # Force-flushed turn: t0 is the flush, not a real end of speech.
+                    session_turns += 1
+                    timer = TurnTimer(session_id, session_turns, vram_reader)
+                    timer.mark("speech_end")
+                    timer.set("forced_flush", True)
                     is_speaking = False
                     captured_buffer = speech_buffer.copy()
                     speech_buffer = []
+                    timer.set("utterance_chunks", len(captured_buffer))
 
                     if pending_interrupt_task is not None and not pending_interrupt_task.done():
                         pending_interrupt_task.cancel()
@@ -674,7 +865,7 @@ async def websocket_endpoint(websocket: WebSocket):
                     task = asyncio.create_task(
                         _handle_speech_end(
                             websocket, captured_buffer, session_history, interrupt_event,
-                            settings.tts.voice,
+                            settings.tts.voice, timer,
                         )
                     )
                     if inference_lock.locked():

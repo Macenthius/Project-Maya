@@ -28,7 +28,7 @@ Thread-safety note:
 import logging
 import queue
 import threading
-from typing import Protocol
+from typing import Any, Callable, Protocol
 
 import numpy as np
 
@@ -143,7 +143,7 @@ class AudioService:
             action = cmd[0]
             try:
                 if action == "write":
-                    _, data, input_rate = cmd
+                    _, data, input_rate, on_written = cmd
                     if _RUST_AUDIO_AVAILABLE:
                         written = engine.write_numpy(data, input_rate)
                     else:
@@ -153,8 +153,15 @@ class AudioService:
                         written if isinstance(written, int) else 0,
                         input_rate,
                     )
+                    if on_written is not None:
+                        # Timing hook: runs right after the Rust push returns.
+                        on_written(written if isinstance(written, int) else 0)
                 elif action == "clear":
                     engine.clear_buffer()
+                elif action == "call":
+                    # Runs after every command queued before it (FIFO), with
+                    # access to the engine, which must stay on this thread.
+                    cmd[1](engine)
             except Exception as exc:
                 logger.error("AudioService audio thread error (action=%s): %s", action, exc, exc_info=True)
 
@@ -200,7 +207,12 @@ class AudioService:
             return
         self._cmd_queue.put(("clear",))
 
-    def write_audio_chunk(self, data: np.ndarray, input_rate: int = _KOKORO_SAMPLE_RATE) -> None:
+    def write_audio_chunk(
+        self,
+        data: np.ndarray,
+        input_rate: int = _KOKORO_SAMPLE_RATE,
+        on_written: Callable[[int], None] | None = None,
+    ) -> None:
         """Write a float32 numpy array to the speaker. Rust resamples internally.
 
         This is the primary audio output path. Called once per TTS sentence chunk.
@@ -209,6 +221,9 @@ class AudioService:
         Args:
             data: float32 PCM in [-1.0, 1.0] at input_rate Hz.
             input_rate: Source sample rate. Default 24,000 Hz (Kokoro native).
+            on_written: Optional callback run on the audio thread after the
+                engine write returns, with the number of samples written.
+                Used for latency marks; must be fast and must not raise.
         """
         if not self._running:
             return
@@ -219,7 +234,25 @@ class AudioService:
             data = data.astype(np.float32)
 
         # Copy the array before enqueuing — the caller's buffer may be reused.
-        self._cmd_queue.put(("write", data.copy(), input_rate))
+        self._cmd_queue.put(("write", data.copy(), input_rate, on_written))
+
+    def run_on_audio_thread(self, fn: Callable[[Any], None]) -> None:
+        """Run fn(engine) on the audio thread, after all commands queued so far.
+
+        Used to finalise per-turn timing records once the turn's audio writes
+        have been processed. If the service is not running, fn(None) runs
+        immediately on the caller's thread.
+
+        Args:
+            fn: Callable taking the engine (or None). Exceptions are logged.
+        """
+        if not self._running:
+            try:
+                fn(None)
+            except Exception:
+                logger.exception("AudioService: run_on_audio_thread callback failed")
+            return
+        self._cmd_queue.put(("call", fn))
 
     @property
     def device_sample_rate(self) -> int:

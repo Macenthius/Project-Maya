@@ -154,3 +154,17 @@ class TestLLMServiceSentenceChunking:
     def test_flush_sentences_handles_ellipsis(self, llm):
         result = llm._flush_sentences("Hmm... that makes sense. ")
         assert "sentences" in result
+
+
+class TestLLMServiceStats:
+    def test_stats_count_tokens_and_times(self, llm):
+        """stats gets token count and first/last token times (no text)."""
+        stats: dict = {}
+        list(llm.generate_stream("Hello there.", [], stats=stats))
+        # The mock stream has 3 chunks with content and 1 empty end chunk.
+        assert stats["n_tokens"] == 3
+        assert stats["last_token"] >= stats["first_token"]
+        assert set(stats) == {"n_tokens", "first_token", "last_token"}
+
+    def test_stats_is_optional(self, llm):
+        assert len(list(llm.generate_stream("Hello there.", []))) >= 1

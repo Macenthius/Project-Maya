@@ -18,6 +18,7 @@ LLMService stateless with respect to history and fully safe for concurrent sessi
 import gc
 import logging
 import re
+from time import perf_counter
 from typing import Generator
 
 from src.exceptions import LLMError, ModelNotLoadedError
@@ -192,6 +193,7 @@ class LLMService:
         self,
         user_text: str,
         history: list[dict[str, str]],
+        stats: dict[str, float] | None = None,
     ) -> Generator[str, None, None]:
         """Generate a streaming response, yielding sentence chunks for TTS.
 
@@ -206,6 +208,9 @@ class LLMService:
             user_text: The user's transcribed speech (used for logging only).
             history: Full conversation history including the current user turn.
                      Format: [{"role": "user"|"assistant", "content": str}, ...]
+            stats: Optional dict filled for latency logging (counts and
+                   perf_counter() times only): "first_token", "last_token",
+                   "n_tokens" (streamed chunks with content ≈ tokens).
 
         Yields:
             str: Sentence-length strings ready for TTS (min MIN_TTS_CHARS chars).
@@ -244,6 +249,12 @@ class LLMService:
                 token = delta.get("content", "")
                 if not token:
                     continue
+
+                if stats is not None:
+                    now = perf_counter()
+                    stats.setdefault("first_token", now)
+                    stats["last_token"] = now
+                    stats["n_tokens"] = stats.get("n_tokens", 0) + 1
 
                 sentence_buffer += token
 
