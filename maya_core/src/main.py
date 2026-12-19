@@ -48,7 +48,7 @@ import uvicorn
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 
-from src.config import settings
+from src.config import MODELS_DIR, missing_model_files, settings
 from src.exceptions import AudioPipelineError, LLMError, MayaError, ModelNotLoadedError
 from src.model.vad import VADEngine
 from src.services.audio_service import AudioService
@@ -135,6 +135,17 @@ async def lifespan(app: FastAPI):
     logger.info("Initialising Maya Core (STT + LLM + TTS pipeline)...")
     logger.info("=" * 60)
 
+    # Say up front which hand-downloaded model files are missing, and where
+    # we looked — otherwise the failure only shows up on the first turn.
+    missing = missing_model_files()
+    if missing:
+        logger.warning("Models folder: %s", MODELS_DIR)
+        for name, path in missing.items():
+            logger.warning("Missing model file (%s): %s", name, path)
+        logger.warning("Run: python maya_core/scripts/download_model.py")
+    else:
+        logger.info("All model files found under %s", MODELS_DIR)
+
     # Audio output
     audio_service = AudioService()
     audio_service.start()
@@ -219,6 +230,10 @@ async def health_check() -> dict:
 
     Frontend polls this before opening the WebSocket to confirm the backend
     is up and models are initialised.
+
+    missing_models lists model names only. The full paths are in the startup
+    log, not here, because /health is reachable by any client and should not
+    expose the server's folder layout.
     """
     return {
         "status": "ok",
@@ -227,6 +242,7 @@ async def health_check() -> dict:
             "llm": llm_service.is_loaded,
             "tts": tts_service.is_loaded,
         },
+        "missing_models": sorted(missing_model_files()),
         "inference_busy": inference_lock.locked(),
     }
 

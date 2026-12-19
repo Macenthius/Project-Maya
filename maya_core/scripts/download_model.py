@@ -26,7 +26,9 @@ from pathlib import Path
 # Paths — must match config.py defaults
 # ---------------------------------------------------------------------------
 BASE_DIR = Path(__file__).parent.parent.parent  # Project root
-MODELS_DIR = BASE_DIR / "models"
+# Same rule as maya_core/src/config.py: <repo>/models unless MAYA_MODELS_DIR is set,
+# so the server always looks where this script saved.
+MODELS_DIR = Path(os.environ.get("MAYA_MODELS_DIR", str(BASE_DIR / "models")))
 
 # Qwen 2.5 7B Q4_K_M — ~4.5 GB download
 QWEN_GGUF_URL = (

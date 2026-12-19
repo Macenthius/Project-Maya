@@ -8,8 +8,42 @@ Never hardcode paths, ports, or model names in service files.
 """
 
 import os
+from pathlib import Path
 
 from pydantic import BaseModel
+
+# ---------------------------------------------------------------------------
+# Model file locations
+# ---------------------------------------------------------------------------
+# Repo root = three levels up from this file (maya_core/src/config.py).
+REPO_ROOT: Path = Path(__file__).resolve().parents[2]
+
+# Default models folder is <repo>/models — the same folder that
+# maya_core/scripts/download_model.py saves to. MAYA_MODELS_DIR overrides it
+# (e.g. to keep the ~5 GB of weights on another drive).
+MODELS_DIR: Path = Path(os.environ.get("MAYA_MODELS_DIR", str(REPO_ROOT / "models")))
+
+LLM_MODEL_FILENAME = "qwen2.5-7b-instruct-q4_k_m.gguf"
+TTS_MODEL_FILENAME = "kokoro-v1.0.onnx"
+TTS_VOICES_FILENAME = "voices-v1.0.bin"
+
+
+def _model_path(env_var: str, filename: str) -> str:
+    """Resolve one model file path.
+
+    A per-file env var wins; otherwise the file is looked up in MODELS_DIR.
+
+    Args:
+        env_var: Name of the per-file override variable.
+        filename: File name inside MODELS_DIR.
+
+    Returns:
+        Absolute path as a string (the services take str paths).
+    """
+    override = os.environ.get(env_var)
+    if override:
+        return str(Path(override))
+    return str(MODELS_DIR / filename)
 
 
 class AudioConfig(BaseModel):
@@ -72,11 +106,8 @@ class LLMConfig(BaseModel):
     STT is guaranteed unloaded before LLM inference (see main.py VRAM protocol).
     """
 
-    # Path to the downloaded .gguf file
-    model_path: str = os.environ.get(
-        "MAYA_LLM_MODEL_PATH",
-        r"d:\Main\Project Polymath\Python\Maya\models\qwen2.5-7b-instruct-q4_k_m.gguf",
-    )
+    # Path to the downloaded .gguf file (override: MAYA_LLM_MODEL_PATH)
+    model_path: str = _model_path("MAYA_LLM_MODEL_PATH", LLM_MODEL_FILENAME)
     # GPU layers: 99 = offload everything; capped by available VRAM
     n_gpu_layers: int = int(os.environ.get("MAYA_LLM_GPU_LAYERS", "99"))
     # Context window: 2048 tokens — reduced from 4096 to keep VRAM safe.
@@ -100,14 +131,9 @@ class TTSConfig(BaseModel):
     Download from: https://github.com/thewh1teagle/kokoro-onnx/releases/tag/model-files-v1.0
     """
 
-    model_path: str = os.environ.get(
-        "MAYA_TTS_MODEL_PATH",
-        r"d:\Main\Project Polymath\Python\Maya\models\kokoro-v1.0.onnx",
-    )
-    voices_path: str = os.environ.get(
-        "MAYA_TTS_VOICES_PATH",
-        r"d:\Main\Project Polymath\Python\Maya\models\voices-v1.0.bin",
-    )
+    # Overrides: MAYA_TTS_MODEL_PATH, MAYA_TTS_VOICES_PATH
+    model_path: str = _model_path("MAYA_TTS_MODEL_PATH", TTS_MODEL_FILENAME)
+    voices_path: str = _model_path("MAYA_TTS_VOICES_PATH", TTS_VOICES_FILENAME)
     # af_bella = warm, pleasant American female — Maya's fixed voice
     voice: str = "af_bella"
     # Speed 1.0 = natural pace; slightly below can feel more thoughtful
@@ -143,3 +169,24 @@ class AppConfig(BaseModel):
 
 # Singleton settings object — import this everywhere
 settings = AppConfig()
+
+
+def missing_model_files(cfg: AppConfig = settings) -> dict[str, str]:
+    """Return the model files that do not exist on disk.
+
+    Only files that must be downloaded by hand are checked. faster-whisper and
+    Silero VAD download themselves on first use, so they are not listed.
+
+    Args:
+        cfg: Settings to check. Defaults to the global settings.
+
+    Returns:
+        Mapping of model name → the exact path that was looked up.
+        Empty if every file is present.
+    """
+    expected = {
+        "llm": cfg.llm.model_path,
+        "tts_model": cfg.tts.model_path,
+        "tts_voices": cfg.tts.voices_path,
+    }
+    return {name: path for name, path in expected.items() if not Path(path).is_file()}

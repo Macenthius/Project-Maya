@@ -82,3 +82,15 @@ $RECYCLE.BIN/
 *.mp3
 *.flac
 !maya_core/tests/fixtures/*.wav
+
+# ============================================================
+# LOCAL TOOLING, BUILD OUTPUT & RUNTIME LOGS
+# ============================================================
+# Per-machine agent/editor settings (contain local paths)
+.claude/
+# Captured frontend build output (contains local paths)
+maya_ui/build_*.txt
+# Written by maya_core/run_tests.bat
+maya_core/pytest_results.txt
+# Per-turn timing logs (logs/turns.jsonl)
+logs/

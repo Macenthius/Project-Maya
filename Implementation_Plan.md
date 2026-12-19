@@ -111,15 +111,15 @@ Browser mic → WS binary → VAD → faster-whisper STT → text
 
 ### Phase 1: Infrastructure & Hygiene
 
-#### [MODIFY] [.gitignore](file:///d:/Main/Project%20Polymath/Python/Maya/.gitignore)
+#### [MODIFY] [.gitignore](.gitignore)
 - Add: `*.log`, `*.txt` build logs, `checkpoint/` (large model weights), `*.pth`, `*.pt`
 
-#### [MODIFY] [config.py](file:///d:/Main/Project%20Polymath/Python/Maya/maya_core/src/config.py)
+#### [MODIFY] [config.py](maya_core/src/config.py)
 - Make `checkpoint_dir` read from env var `MAYA_CHECKPOINT_DIR`
 - Add new config fields: `stt_model`, `llm_model_path`, `tts_voice`, `tts_speed`
 - Remove Mini-Omni2-specific config
 
-#### [MODIFY] [main.py](file:///d:/Main/Project%20Polymath/Python/Maya/maya_core/src/main.py)
+#### [MODIFY] [main.py](maya_core/src/main.py)
 - Add `uvicorn.run()` block at bottom so `python -m maya_core.src.main` works
 - Remove `librosa` import and pitch-shift logic entirely
 - Update WS protocol to also send `{type: "transcript", role: "user"|"maya", text: str}`
@@ -134,21 +134,21 @@ Browser mic → WS binary → VAD → faster-whisper STT → text
 
 ### Phase 2: STT Service (faster-whisper)
 
-#### [NEW] [stt_service.py](file:///d:/Main/Project%20Polymath/Python/Maya/maya_core/src/services/stt_service.py)
+#### [NEW] [stt_service.py](maya_core/src/services/stt_service.py)
 - `STTService` class wrapping faster-whisper
 - `transcribe(audio: np.ndarray, sr: int) -> str` — accepts numpy, returns text
 - Loads model on first call, caches it
 - `unload()` method for sequential memory management
 - Uses `compute_type="int8"`, `beam_size=1` for speed
 
-#### [NEW] [test_stt.py](file:///d:/Main/Project%20Polymath/Python/Maya/maya_core/tests/test_stt.py)
+#### [NEW] [test_stt.py](maya_core/tests/test_stt.py)
 - Unit tests with mocked whisper model
 
 ---
 
 ### Phase 3: LLM Service (Qwen 2.5 via llama-cpp-python)
 
-#### [NEW] [llm_service.py](file:///d:/Main/Project%20Polymath/Python/Maya/maya_core/src/services/llm_service.py)
+#### [NEW] [llm_service.py](maya_core/src/services/llm_service.py)
 - `LLMService` class wrapping llama-cpp-python
 - `generate_stream(user_text: str) -> Generator[str]` — yields text chunks (sentences)
 - Manages conversation history (system prompt + last N turns, within 4096 context)
@@ -156,31 +156,31 @@ Browser mic → WS binary → VAD → faster-whisper STT → text
 - `load()` / `unload()` for GPU memory management
 - Therapist system prompt baked in
 
-#### [NEW] [test_llm.py](file:///d:/Main/Project%20Polymath/Python/Maya/maya_core/tests/test_llm.py)
+#### [NEW] [test_llm.py](maya_core/tests/test_llm.py)
 - Unit tests with mocked Llama model
 
 ---
 
 ### Phase 4: TTS Service (Kokoro-82M)
 
-#### [NEW] [tts_service.py](file:///d:/Main/Project%20Polymath/Python/Maya/maya_core/src/services/tts_service.py)
+#### [NEW] [tts_service.py](maya_core/src/services/tts_service.py)
 - `TTSService` class wrapping kokoro-onnx
 - `synthesize(text: str) -> np.ndarray` — returns 24kHz float32 audio
 - Configurable voice preset (`af_bella` default)
 - Runs on CPU — no GPU interaction
 - Pre-loaded at startup (tiny model, ~100MB RAM)
 
-#### [NEW] [test_tts.py](file:///d:/Main/Project%20Polymath/Python/Maya/maya_core/tests/test_tts.py)
+#### [NEW] [test_tts.py](maya_core/tests/test_tts.py)
 - Unit tests with mocked kokoro model
 
 ---
 
 ### Phase 5: Rust Audio Engine — Resampling + Zero-Copy
 
-#### [MODIFY] [Cargo.toml](file:///d:/Main/Project%20Polymath/Python/Maya/maya_audio/Cargo.toml)
+#### [MODIFY] [Cargo.toml](maya_audio/Cargo.toml)
 - Add `rubato = "0.14"` for high-quality sample rate conversion
 
-#### [MODIFY] [lib.rs](file:///d:/Main/Project%20Polymath/Python/Maya/maya_audio/src/lib.rs)
+#### [MODIFY] [lib.rs](maya_audio/src/lib.rs)
 - Add `write_resampled(data: Vec<f32>, input_rate: u32)` method
   - Uses rubato's `SincFixedIn` resampler (24kHz → device sample rate)
   - Caches the resampler instance (same ratio every call)
@@ -192,7 +192,7 @@ Browser mic → WS binary → VAD → faster-whisper STT → text
 
 ### Phase 6: Wire Everything Together
 
-#### [MODIFY] [main.py](file:///d:/Main/Project%20Polymath/Python/Maya/maya_core/src/main.py) — Major Rewrite
+#### [MODIFY] [main.py](maya_core/src/main.py) — Major Rewrite
 Replace the inference pipeline in the WebSocket handler:
 
 ```python
@@ -217,14 +217,14 @@ async def handle_speech_end(speech_buffer, websocket):
     await send_json(ws, {"type": "status", "msg": "Listening..."})
 ```
 
-#### [MODIFY] [audio_service.py](file:///d:/Main/Project%20Polymath/Python/Maya/maya_core/src/services/audio_service.py)
+#### [MODIFY] [audio_service.py](maya_core/src/services/audio_service.py)
 - Use `write_numpy()` or `write_resampled()` instead of `write(data.tolist())`
 - Pass `input_rate=24000` so Rust handles resampling
 
-#### [DELETE] [inference.py](file:///d:/Main/Project%20Polymath/Python/Maya/maya_core/src/model/inference.py)
+#### [DELETE] `maya_core/src/model/inference.py`
 - No longer needed — replaced by STT + LLM + TTS services
 
-#### [MODIFY] [requirements.txt](file:///d:/Main/Project%20Polymath/Python/Maya/maya_core/requirements.txt)
+#### [MODIFY] [requirements.txt](maya_core/requirements.txt)
 - Remove: `litgpt`, `snac`, `openai-whisper`, `librosa`
 - Add: `faster-whisper`, `llama-cpp-python`, `kokoro-onnx`
 
@@ -232,7 +232,7 @@ async def handle_speech_end(speech_buffer, websocket):
 
 ### Phase 7: Model Download & Setup
 
-#### [MODIFY] [download_model.py](file:///d:/Main/Project%20Polymath/Python/Maya/maya_core/scripts/download_model.py)
+#### [MODIFY] [download_model.py](maya_core/scripts/download_model.py)
 - Replace Mini-Omni2 download with:
   1. faster-whisper `small` model (auto-downloaded by library)
   2. Qwen 2.5 7B Q4_K_M GGUF from HuggingFace
