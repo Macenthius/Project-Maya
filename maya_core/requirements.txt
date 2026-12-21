@@ -4,6 +4,10 @@
 torch>=2.4.0
 torchaudio>=2.4.0
 
+# ── Voice activity detection — Silero VAD (pinned: the model changes between
+# releases; 6.3 is stricter at the same threshold than the 6.2 torch.hub copy)
+silero-vad==6.3
+
 # ── Speech-to-Text — faster-whisper (CTranslate2 backend) ───────────────────
 # ~500 MB VRAM (small model, int8_float16). Auto-downloads model weights.
 faster-whisper>=1.0.0

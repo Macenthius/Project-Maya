@@ -15,6 +15,7 @@ Why lifespan must be overridden:
   that applies all mocks, then yield.
 """
 
+import os
 import sys
 import types
 from contextlib import asynccontextmanager
@@ -30,6 +31,11 @@ from fastapi.testclient import TestClient
 # These run ONCE when conftest.py is imported (before any test file).
 # Order matters: inject before any src.* import.
 # ---------------------------------------------------------------------------
+
+# Hermetic config: never read the developer's .env (e.g. tuned VAD values
+# written by scripts/vad_harness.py). Must run before src.config is imported.
+os.environ["MAYA_ENV_FILE"] = ""
+
 
 def _inject_mock_torch() -> MagicMock:
     """Minimal torch mock so VAD and service unload() calls resolve safely."""

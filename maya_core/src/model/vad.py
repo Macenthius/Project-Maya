@@ -1,6 +1,13 @@
 """
 vad.py — Silero VAD wrapper for Maya Core.
 
+Model source: the pinned `silero-vad` pip package (requirements.txt), not
+torch.hub "master". torch.hub fetched whatever master was on first run and
+cached it forever (6.2.1 here), so the model could differ between machines.
+v6.3 is a new model: fewer false positives on non-speech, catches short
+pauses better, and is "slightly stricter at the same threshold" (release
+notes), so thresholds tuned on 6.2 should be re-checked (scripts/vad_harness.py).
+
 WHY lazy torch import:
   torch is a large package tied to a specific CUDA version and Python environment.
   Importing it at module scope breaks test collection in any environment that
@@ -33,25 +40,16 @@ class VADEngine:
             min_silence_duration_ms: Silence that ends an utterance (Silero
                 VADIterator parameter; its default is 100 ms).
         """
-        # Lazy import: torch is only resolved when a real VADEngine is
-        # instantiated, not when the module is imported. Tests can therefore
-        # patch `src.model.vad.torch` before calling VADEngine().
-        import torch  # noqa: PLC0415
+        # Lazy import: torch / silero_vad are only resolved when a real
+        # VADEngine is instantiated, not when the module is imported. Tests
+        # inject fakes into sys.modules before calling VADEngine().
+        import silero_vad  # noqa: PLC0415
 
         self.threshold = threshold
-        self.model, utils = torch.hub.load(
-            repo_or_dir="snakers4/silero-vad",
-            model="silero_vad",
-            force_reload=False,
-            onnx=False,
-        )
-        (
-            self.get_speech_timestamps,
-            self.save_audio,
-            self.read_audio,
-            self.VADIterator,
-            self.collect_chunks,
-        ) = utils
+        # One model per session: the iterator keeps recurrent state in it.
+        # JIT (torch) model, as before; ~2 MB, loads in milliseconds.
+        self.model = silero_vad.load_silero_vad(onnx=False)
+        self.VADIterator = silero_vad.VADIterator
 
         self.model.eval()
         self.vad_iterator = self.VADIterator(

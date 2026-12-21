@@ -12,11 +12,51 @@ from pathlib import Path
 
 from pydantic import BaseModel
 
+# Repo root = three levels up from this file (maya_core/src/config.py).
+REPO_ROOT: Path = Path(__file__).resolve().parents[2]
+
+
+# ---------------------------------------------------------------------------
+# .env support (middle layer of the precedence above)
+# ---------------------------------------------------------------------------
+def load_env_file(path: Path) -> dict[str, str]:
+    """Load KEY=VALUE lines from `path` into os.environ, without overriding.
+
+    Real environment variables win over the file (setdefault), so a one-off
+    `MAYA_X=... python -m src.main` still works. Blank lines and # comments are
+    skipped; values may be wrapped in single or double quotes. A missing file
+    is fine. No dependency on python-dotenv: the format needed here is tiny.
+
+    Args:
+        path: The .env file to read.
+
+    Returns:
+        The key/value pairs found in the file (whether or not they were applied).
+    """
+    if not path.is_file():
+        return {}
+    found: dict[str, str] = {}
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key, value = key.strip(), value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+            value = value[1:-1]
+        found[key] = value
+        os.environ.setdefault(key, value)
+    return found
+
+
+# MAYA_ENV_FILE picks another file; set it to "" to skip .env (the tests do).
+_ENV_FILE = os.environ.get("MAYA_ENV_FILE", str(REPO_ROOT / ".env"))
+if _ENV_FILE:
+    load_env_file(Path(_ENV_FILE))
+
 # ---------------------------------------------------------------------------
 # Model file locations
 # ---------------------------------------------------------------------------
-# Repo root = three levels up from this file (maya_core/src/config.py).
-REPO_ROOT: Path = Path(__file__).resolve().parents[2]
 
 # Default models folder is <repo>/models — the same folder that
 # maya_core/scripts/download_model.py saves to. MAYA_MODELS_DIR overrides it

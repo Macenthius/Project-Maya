@@ -83,3 +83,32 @@ class TestSttUnloadEachTurn:
     )
     def test_mode_and_device(self, mode: str, device: str, expected: bool) -> None:
         assert config.stt_unload_each_turn(mode, device) is expected
+
+
+class TestEnvFile:
+    """.env loading: env var → .env → defaults (config.load_env_file)."""
+
+    def test_loads_values_and_skips_comments(self, tmp_path, monkeypatch):
+        env = tmp_path / ".env"
+        env.write_text(
+            "# tuned by scripts/vad_harness.py\n\nMAYA_T_A=0.55\nMAYA_T_B = '700'\nnot a line\n",
+            encoding="utf-8",
+        )
+        monkeypatch.delenv("MAYA_T_A", raising=False)
+        monkeypatch.delenv("MAYA_T_B", raising=False)
+        found = config.load_env_file(env)
+        assert found == {"MAYA_T_A": "0.55", "MAYA_T_B": "700"}
+        assert os.environ["MAYA_T_A"] == "0.55"
+        assert os.environ["MAYA_T_B"] == "700"
+        monkeypatch.delenv("MAYA_T_A")
+        monkeypatch.delenv("MAYA_T_B")
+
+    def test_real_environment_wins(self, tmp_path, monkeypatch):
+        env = tmp_path / ".env"
+        env.write_text("MAYA_T_C=from_file\n", encoding="utf-8")
+        monkeypatch.setenv("MAYA_T_C", "from_env")
+        config.load_env_file(env)
+        assert os.environ["MAYA_T_C"] == "from_env"
+
+    def test_missing_file_is_fine(self, tmp_path):
+        assert config.load_env_file(tmp_path / "nope.env") == {}

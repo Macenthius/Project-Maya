@@ -23,7 +23,7 @@ from unittest.mock import patch, MagicMock
 
 @pytest.fixture()
 def mocked_vad():
-    """VADEngine with torch entirely mocked via sys.modules injection."""
+    """VADEngine with torch and silero_vad mocked via sys.modules injection."""
     import sys
     from unittest.mock import MagicMock
 
@@ -31,24 +31,21 @@ def mocked_vad():
     mock_iterator_instance = MagicMock()
     mock_iterator_cls = MagicMock(return_value=mock_iterator_instance)
 
-    mock_utils = (
-        MagicMock(),        # get_speech_timestamps
-        MagicMock(),        # save_audio
-        MagicMock(),        # read_audio
-        mock_iterator_cls,  # VADIterator
-        MagicMock(),        # collect_chunks
-    )
+    # Fake silero_vad package: load_silero_vad() + VADIterator
+    mock_silero = MagicMock()
+    mock_silero.load_silero_vad.return_value = mock_model
+    mock_silero.VADIterator = mock_iterator_cls
 
-    # Build a fake torch module
+    # Fake torch module (process_chunk converts numpy → tensor)
     mock_torch = MagicMock()
-    mock_torch.hub.load.return_value = (mock_model, mock_utils)
     mock_torch.from_numpy.side_effect = lambda arr: MagicMock()
 
-    # Inject before any import of VADEngine so lazy `import torch` resolves here
-    original = sys.modules.get('torch')
+    # Inject before any import of VADEngine so lazy imports resolve here
+    original = {name: sys.modules.get(name) for name in ("torch", "silero_vad")}
     sys.modules['torch'] = mock_torch
+    sys.modules['silero_vad'] = mock_silero
 
-    # Force reimport so VADEngine picks up the mocked torch
+    # Force reimport so VADEngine picks up the mocked modules
     if 'src.model.vad' in sys.modules:
         del sys.modules['src.model.vad']
 
@@ -57,11 +54,12 @@ def mocked_vad():
 
     yield vad, mock_iterator_instance
 
-    # Restore original torch state
-    if original is None:
-        sys.modules.pop('torch', None)
-    else:
-        sys.modules['torch'] = original
+    # Restore original module state
+    for name, module in original.items():
+        if module is None:
+            sys.modules.pop(name, None)
+        else:
+            sys.modules[name] = module
     if 'src.model.vad' in sys.modules:
         del sys.modules['src.model.vad']
 
