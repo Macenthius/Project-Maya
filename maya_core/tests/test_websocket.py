@@ -179,3 +179,19 @@ class TestControlFrames:
 # (e.g. inject a monkeypatched lock that simulates contention within the
 # same event loop). Tracked for Phase 7 test improvements.
 # ---------------------------------------------------------------------------
+
+
+def test_client_disconnect_ends_session_without_error(test_app, caplog):
+    """Closing the socket must not log 'Unexpected WebSocket session error'."""
+    import logging  # noqa: PLC0415
+    import time  # noqa: PLC0415
+
+    client, _mock_vad = test_app
+    with caplog.at_level(logging.INFO, logger="src.main"):
+        with client.websocket_connect("/ws") as ws:
+            ws.receive_json()
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and "session closed" not in caplog.text:
+            time.sleep(0.02)
+    assert "WebSocket session closed" in caplog.text
+    assert "Unexpected WebSocket session error" not in caplog.text

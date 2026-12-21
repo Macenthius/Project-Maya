@@ -1129,6 +1129,10 @@ async def websocket_endpoint(websocket: WebSocket):
             #    Text   = JSON control frame (reserved for future use).
             # ----------------------------------------------------------
             message = await websocket.receive()
+            if message.get("type") == "websocket.disconnect":
+                # Calling receive() again would raise; end the session cleanly.
+                logger.info("WebSocket disconnected: %s", websocket.client)
+                break
 
             if "bytes" in message and message["bytes"]:
                 raw = message["bytes"]
