@@ -172,6 +172,16 @@ class TestEndOfTurnGate:
         assert commit.decision == "timeout" and commit.probability == pytest.approx(0.1)
         assert commit.wait_ms == pytest.approx(4 * CHUNK_S * 1000)
 
+    def test_pause_times_out_on_wall_clock_when_chunks_stop(self):
+        """Live stall (2026-12-21): chunks stopped arriving; the hold must still end."""
+        gate = _gate(0.1, hold_s=2.0)
+        gate.begin(_chunks(5), end_t=100.0)
+        gate.add_silence(_chunks(1)[0])  # one chunk = 32 ms of audio time
+        assert gate.poll(now=101.0) is None
+        commit = gate.poll(now=102.1)
+        assert commit.decision == "timeout"
+        assert commit.wait_ms == pytest.approx(2100)
+
     def test_resume_returns_held_audio_and_pause(self):
         detector = MockTurnDetector(0.1)
         gate = _gate(detector=detector)
@@ -313,3 +323,31 @@ class TestWebSocketTurnDetection:
         (rec,) = _turn_records(log_path)
         assert rec["values"]["eot_decision"] == "complete"
         assert rec["values"]["eot_wait_ms"] < 60_000
+
+    def test_held_turn_is_decided_when_mic_audio_stops(
+        self, test_app, mock_stt_service, mock_llm_service, monkeypatch, tmp_path
+    ):
+        """No chunks after the VAD end: the poll timer still ends the hold."""
+        detector = MockTurnDetector(0.1)
+        main_module, log_path, sizes = self._setup(
+            monkeypatch, tmp_path, mock_stt_service, mock_llm_service, detector)
+        monkeypatch.setattr(main_module.settings.turn, "max_pause_ms", 400)
+        client, mock_vad = test_app
+        mock_vad.process_chunk.side_effect = itertools.chain(
+            list(self.SEGMENT), itertools.repeat(None))
+        chunk = pcm_bytes(np.full(512, 0.1, dtype=np.float32))
+        with client.websocket_connect("/ws") as ws:
+            ws.receive_json()  # initial status
+            for _ in self.SEGMENT:
+                ws.send_bytes(chunk)
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                msg = ws.receive_json()
+                if msg["type"] == "transcript" and msg["role"] == "maya":
+                    break
+            else:
+                raise AssertionError("Maya never replied")
+        assert sizes == [4 * 512]
+        (rec,) = _turn_records(log_path)
+        assert rec["values"]["eot_decision"] == "timeout"
+        assert rec["values"]["eot_wait_ms"] >= 100

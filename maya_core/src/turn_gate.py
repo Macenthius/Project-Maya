@@ -13,9 +13,11 @@ Flow for one utterance (one WebSocket session owns one gate):
   VAD start while held → resume(): the user kept talking; the held audio,
               the pause and the new speech continue as ONE utterance.
 
-Times are measured in audio (chunks received), not wall-clock, so the logic
-is deterministic and testable. The browser streams continuously, so audio
-time tracks real time.
+Waiting time is the larger of audio time (chunks received) and wall-clock
+time since the VAD end. Audio time alone stalled live: in session cfaa0397
+(2026-12-21) mic chunks arrived ~2 per second while a turn was held, and a
+2 s hold took 12-26 s. The WS handler also polls on a timer, so a decision
+never waits for the next chunk.
 """
 
 from __future__ import annotations
@@ -118,12 +120,17 @@ class EndOfTurnGate:
                     len(hold.trailing) * self._chunk_s)
         return hold.chunks + hold.trailing
 
-    def poll(self) -> TurnCommit | None:
-        """Return a commit once the turn is decided, else None (keep waiting)."""
+    def poll(self, now: float | None = None) -> TurnCommit | None:
+        """Return a commit once the turn is decided, else None (keep waiting).
+
+        Args:
+            now: perf_counter() time; defaults to the current time.
+        """
         hold = self._hold
         if hold is None:
             return None
-        waited_s = len(hold.trailing) * self._chunk_s
+        now = time.perf_counter() if now is None else now
+        waited_s = max(len(hold.trailing) * self._chunk_s, now - hold.end_t)
         probability: float | None = None
         decision: str | None = None
         if hold.future.done():

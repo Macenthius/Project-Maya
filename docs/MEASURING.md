@@ -82,6 +82,8 @@ With Smart Turn on, each turn also has these values, which together explain the 
 | `eot_detect_ms` | model run time |
 | `eot_wait_ms` | how long the turn was held after `speech_end` |
 | `eot_resumes` | times you carried on after a pause within this turn (each is a split avoided) |
+| `mic_gaps` | gaps of more than 0.3 s between mic chunks since the previous turn (the browser normally sends one every 32 ms) |
+| `mic_gap_max_ms` | longest such gap. Gaps also appear in the server log as "Mic audio gap"; "Event loop was blocked" means the server, not the browser, stalled |
 
 Without Smart Turn (`MAYA_TURN_DETECTOR=0`, or model file missing) the values are absent and the VAD silence is 500 ms.
 

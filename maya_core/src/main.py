@@ -136,6 +136,15 @@ MAX_SPEECH_BUFFER_CHUNKS: int = int(
 # Merged utterances (see _TurnContext) are capped at the same length.
 MAX_MERGED_SPEECH_CHUNKS: int = MAX_SPEECH_BUFFER_CHUNKS
 MIN_SPEECH_BUFFER_CHUNKS: int = 3    # ~96ms — below this, discard as noise (clicks/pops)
+# End-of-turn gate is re-checked on this timer as well as on each mic chunk,
+# so a decision never waits for the next chunk to arrive.
+TURN_POLL_INTERVAL_S = 0.05
+# A gap between mic chunks longer than this is logged and counted per turn
+# (chunks are 32 ms apart when the browser streams normally).
+MIC_GAP_LOG_S = 0.3
+# The poll timer firing this much later than scheduled means the event loop
+# was blocked; logged so a stall can be told apart from a browser gap.
+LOOP_LAG_LOG_S = 0.25
 
 # ---------------------------------------------------------------------------
 # Security limits
@@ -994,7 +1003,36 @@ async def websocket_endpoint(websocket: WebSocket):
                       else round(commit.detect_ms, 1))
             timer.set("eot_wait_ms", round(commit.wait_ms))
             timer.set("eot_resumes", commit.resumes)
+        timer.set("mic_gaps", mic_gaps)
+        timer.set("mic_gap_max_ms", round(mic_gap_max_s * 1000))
+        _reset_mic_gaps()
         _start_turn(chunks, timer)
+
+    # Mic-delivery diagnostics since the last committed turn (counts and
+    # durations only).
+    mic_gaps = 0
+    mic_gap_max_s = 0.0
+    last_chunk_t: float | None = None
+
+    def _reset_mic_gaps() -> None:
+        nonlocal mic_gaps, mic_gap_max_s
+        mic_gaps, mic_gap_max_s = 0, 0.0
+
+    async def _poll_gate_on_timer() -> None:
+        """Decide held turns on time even when mic chunks stop arriving."""
+        expected = time.perf_counter() + TURN_POLL_INTERVAL_S
+        while True:
+            await asyncio.sleep(TURN_POLL_INTERVAL_S)
+            now = time.perf_counter()
+            if now - expected > LOOP_LAG_LOG_S:
+                logger.warning("Event loop was blocked for %.2f s.", now - expected)
+            expected = now + TURN_POLL_INTERVAL_S
+            if gate is not None and gate.held:
+                commit = gate.poll(now)
+                if commit is not None:
+                    _commit_turn(commit.chunks, commit.end_t, commit)
+
+    gate_task: asyncio.Task | None = None
     # Opt-in calibration recording (MAYA_RECORD_INPUT=1); None when off.
     recorder: SessionRecorder | None = None
     if settings.audio.record_input:
@@ -1026,6 +1064,9 @@ async def websocket_endpoint(websocket: WebSocket):
             await _send_json(websocket, {"type": "error", "msg": "VAD init failed. Please refresh."})
             await websocket.close()
             return  # finally still runs — counter is decremented
+
+        if gate is not None:
+            gate_task = asyncio.create_task(_poll_gate_on_timer())
 
         while True:
             # ----------------------------------------------------------
@@ -1077,6 +1118,13 @@ async def websocket_endpoint(websocket: WebSocket):
 
             if audio_chunk.size == 0:
                 continue
+            arrived = time.perf_counter()
+            if last_chunk_t is not None and arrived - last_chunk_t > MIC_GAP_LOG_S:
+                gap = arrived - last_chunk_t
+                mic_gaps += 1
+                mic_gap_max_s = max(mic_gap_max_s, gap)
+                logger.warning("Mic audio gap: no chunk from the browser for %.2f s.", gap)
+            last_chunk_t = arrived
             if recorder is not None:
                 recorder.write(audio_chunk)
 
@@ -1165,6 +1213,8 @@ async def websocket_endpoint(websocket: WebSocket):
             _active_connections[client_ip] = count - 1
         if recorder is not None:
             recorder.close()
+        if gate_task is not None:
+            gate_task.cancel()
         if gate is not None:
             gate.cancel()
         # Cancel any pending interrupt task to avoid it running after disconnect
