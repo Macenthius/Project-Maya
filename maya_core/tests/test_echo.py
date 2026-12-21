@@ -237,31 +237,94 @@ class TestWebSocketEchoGuards:
             time.sleep(0.3)  # let any started turn run
 
     def test_short_sound_while_maya_speaks_is_ignored(
-        self, test_app, mock_stt_service, monkeypatch, playing
+        self, test_app, mock_stt_service, caplog, playing
     ):
         client, mock_vad = test_app
-        cleared = []
-        import src.main as main_module  # noqa: PLC0415
-
-        monkeypatch.setattr(main_module.audio_service, "clear_buffer", lambda: cleared.append(1))
         playing[0] = True
         # 4 chunks (~130 ms) of "speech": shorter than the 400 ms barge-in.
         events = [{"start": 0.0}, None, None, None, {"end": 0.2}]
-        self._send(client, mock_vad, events, n_chunks=8)
-        assert cleared == []  # Maya kept talking
+        with caplog.at_level("INFO", logger="src.main"):
+            self._send(client, mock_vad, events, n_chunks=8)
+        assert "user interrupted Maya" not in caplog.text  # Maya kept talking
         mock_stt_service.transcribe.assert_not_called()
 
-    def test_sustained_speech_interrupts_maya(self, test_app, monkeypatch, playing):
-        client, mock_vad = test_app
-        cleared = []
+    @pytest.mark.parametrize("heard, stops", [
+        ("wait, stop for a second", True),   # the user
+        ("", False),                          # echo too garbled for words
+        ("it feels like everything", False),  # Maya's own words
+    ])
+    def test_sustained_sound_stops_maya_only_for_the_users_words(
+        self, test_app, mock_stt_service, monkeypatch, caplog, playing, heard, stops
+    ):
         import src.main as main_module  # noqa: PLC0415
 
-        monkeypatch.setattr(main_module.audio_service, "clear_buffer", lambda: cleared.append(1))
+        client, mock_vad = test_app
+        monkeypatch.setattr(main_module, "spoken_log", SpokenLog())
+        main_module.spoken_log.add("Sometimes it feels like everything is happening at once.")
+        mock_stt_service.transcribe.side_effect = lambda *_a: heard
+        playing[0] = True
+        n = main_module.settings.echo.barge_in_min_ms * 16 // 512 + 6
+        events = [{"start": 0.0}] + [None] * n
+        with caplog.at_level("INFO", logger="src.main"):
+            self._send(client, mock_vad, events, n_chunks=n + 1)
+        assert ("user interrupted Maya" in caplog.text) is stops
+        assert mock_stt_service.transcribe.call_count >= 1
+
+    def test_without_verification_duration_alone_stops_maya(
+        self, test_app, mock_stt_service, monkeypatch, caplog, playing
+    ):
+        import src.main as main_module  # noqa: PLC0415
+
+        client, mock_vad = test_app
+        monkeypatch.setattr(main_module.settings.echo, "verify_barge_in", False)
         playing[0] = True
         n = main_module.settings.echo.barge_in_min_ms * 16 // 512 + 2
-        events = [{"start": 0.0}] + [None] * n
-        self._send(client, mock_vad, events, n_chunks=n + 1)
-        assert len(cleared) == 1
+        with caplog.at_level("INFO", logger="src.main"):
+            self._send(client, mock_vad, [{"start": 0.0}] + [None] * n, n_chunks=n + 1)
+        assert "user interrupted Maya" in caplog.text
+        mock_stt_service.transcribe.assert_not_called()
+
+    def test_short_real_interruption_waits_for_its_check(
+        self, test_app, mock_stt_service, mock_llm_service, monkeypatch, caplog, playing
+    ):
+        """"Stop!" ends before its check returns: held, then stops Maya and is answered."""
+        import threading  # noqa: PLC0415
+
+        import src.main as main_module  # noqa: PLC0415
+
+        client, mock_vad = test_app
+        release = threading.Event()
+        calls: list[int] = []
+
+        def _slow(*_a):
+            calls.append(1)
+            if len(calls) == 1:  # the barge-in check: finishes after the VAD end
+                release.wait(2.0)
+            return "stop please"
+
+        mock_stt_service.transcribe.side_effect = _slow
+        mock_llm_service.generate_stream.side_effect = lambda *a, **k: iter(["Okay, stopping."])
+        playing[0] = True
+        n = main_module.settings.echo.barge_in_min_ms * 16 // 512 + 1
+        events = [{"start": 0.0}] + [None] * n + [{"end": 0.6}]
+
+        def _on_chunk(i: int) -> None:
+            if i == n + 3:
+                release.set()  # check returns while the utterance is held
+
+        with caplog.at_level("INFO", logger="src.main"):
+            self._send(client, mock_vad, events, n_chunks=n + 12, on_chunk=_on_chunk)
+        assert "user interrupted Maya (verified" in caplog.text
+        mock_llm_service.generate_stream.assert_called_once()
+
+    def test_hanging_up_stops_maya(self, test_app, monkeypatch):
+        import src.main as main_module  # noqa: PLC0415
+
+        client, mock_vad = test_app
+        cleared = []
+        monkeypatch.setattr(main_module.audio_service, "clear_buffer", lambda: cleared.append(1))
+        self._send(client, mock_vad, [], n_chunks=2)
+        assert cleared == [1]
 
     def test_transcript_of_mayas_own_words_is_dropped(
         self, test_app, mock_stt_service, mock_llm_service, monkeypatch, tmp_path, playing
@@ -314,3 +377,31 @@ class TestWebSocketEchoGuards:
         monkeypatch.setattr(main_module, "echo_canceller_factory", lambda: aec)
         self._send(client, mock_vad, [], n_chunks=5)
         assert aec.calls == 5
+
+
+def test_recorder_writes_three_channel_echo_diagnostics(tmp_path):
+    import wave  # noqa: PLC0415
+
+    from src.recording import SessionRecorder  # noqa: PLC0415
+
+    rec = SessionRecorder(tmp_path / "s.echo.wav", SAMPLE_RATE, channels=3)
+    frame = np.zeros((FRAME_SAMPLES, 3), dtype=np.float32)
+    frame[:, 1] = 0.5
+    rec.write(frame)
+    rec.close()
+    with wave.open(str(tmp_path / "s.echo.wav"), "rb") as w:
+        assert w.getnchannels() == 3 and w.getnframes() == FRAME_SAMPLES
+        pcm = np.frombuffer(w.readframes(FRAME_SAMPLES), dtype="<i2").reshape(-1, 3)
+    assert (pcm[:, 1] > 16000).all() and not pcm[:, 0].any()
+
+
+@pytest.mark.skipif(not _HAS_LIVEKIT, reason="livekit not installed")
+def test_echo_canceller_tap_sees_mic_reference_and_output():
+    ref = PlaybackReference()
+    ref.add(np.full(SAMPLE_RATE, 0.25, dtype=np.float32), SAMPLE_RATE, start_t=0.0)
+    aec = create_echo_canceller(True, ref)
+    seen = []
+    aec.tap = lambda mic, r, out: seen.append((mic.size, float(r.max()), out.size))
+    aec.process(np.zeros(512, dtype=np.float32), arrival_t=0.032)
+    aec.close()
+    assert len(seen) == 3 and seen[0] == (FRAME_SAMPLES, pytest.approx(0.25), FRAME_SAMPLES)

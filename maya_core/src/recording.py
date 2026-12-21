@@ -35,12 +35,13 @@ class SessionRecorder:
     valid on disk even if the server is killed mid-session.
     """
 
-    def __init__(self, path: Path, sample_rate: int) -> None:
+    def __init__(self, path: Path, sample_rate: int, channels: int = 1) -> None:
         """Open `path` for writing (parent folders are created).
 
         Args:
             path: Destination .wav file.
             sample_rate: Sample rate of the incoming chunks (16 kHz).
+            channels: Channels per frame; chunks are then (n, channels) arrays.
         """
         self.path = path
         self.frames = 0
@@ -51,7 +52,7 @@ class SessionRecorder:
             # Own the file object so it can be flushed (wave does not flush).
             self._file = open(path, "wb")  # noqa: SIM115 — closed in close()
             wav = wave.open(self._file, "wb")
-            wav.setnchannels(1)
+            wav.setnchannels(channels)
             wav.setsampwidth(2)
             wav.setframerate(sample_rate)
             self._wav = wav
@@ -73,7 +74,7 @@ class SessionRecorder:
             pcm = (np.clip(chunk, -1.0, 1.0) * _INT16_MAX).astype("<i2")
             self._wav.writeframes(pcm.tobytes())
             self._file.flush()
-            self.frames += chunk.size
+            self.frames += chunk.shape[0]
         except Exception:
             logger.warning("Input recording failed — stopping it for this session.", exc_info=True)
             self.close()

@@ -19,7 +19,7 @@ MAYA_RECORD_INPUT=1
 
 Each session's mic input is saved to `logs/recordings/<session>.wav`, after the
 browser's noise suppression and the server's echo cancellation: exactly what the
-VAD hears.
+VAD hears. With echo cancellation on, `<session>.echo.wav` is also written: three channels, the raw mic, Maya's playback as the canceller saw it, and the cleaned mic. It is for checking the echo canceller in your room.
 The files stay on this machine. `logs/` is git-ignored.
 
 For a useful recording, 5 to 10 minutes in total is enough:

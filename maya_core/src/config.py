@@ -296,6 +296,12 @@ class EchoConfig(BaseModel):
     # While Maya is speaking, speech must last this long before it stops her.
     # Short sounds (echo leaking through, coughs, "mm-hm") are ignored.
     barge_in_min_ms: int = int(os.environ.get("MAYA_BARGE_IN_MIN_MS", "400"))
+    # Before stopping her, transcribe that sound and stop only for real words
+    # that are not her own. Session bb042d25 (2026-12-21, laptop speakers):
+    # echo got past the canceller and cut off 10 of 19 replies; every one
+    # transcribed as nothing or as her own words. Costs ~1.5-2 s of extra
+    # barge-in time (Whisper on CPU). Off: MAYA_BARGE_IN_VERIFY=0.
+    verify_barge_in: bool = os.environ.get("MAYA_BARGE_IN_VERIFY", "1") != "0"
     # A transcript heard while Maya spoke is dropped as her own echo when at
     # least this fraction of its words are, in order, words she just said.
     text_match: float = float(os.environ.get("MAYA_ECHO_TEXT_MATCH", "0.6"))

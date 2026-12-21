@@ -44,7 +44,7 @@ import threading
 import time
 import uuid
 from dataclasses import dataclass
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Callable
@@ -96,6 +96,11 @@ _executor = ThreadPoolExecutor(max_workers=2)
 # End-of-turn checks (~0.2 s, CPU) get their own thread so they never wait
 # behind STT/LLM/TTS work, and the WS loop keeps receiving audio meanwhile.
 _turn_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="turn")
+# Barge-in checks: Whisper on a sound heard while Maya speaks, run beside the
+# playing pipeline (which occupies _executor until the reply is generated).
+_barge_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="barge")
+# Longest audio a barge-in check transcribes (the latest part of the sound).
+BARGE_CHECK_MAX_CHUNKS = 62  # 62 × 32 ms ≈ 2 s
 
 # Serialises GPU access — prevents concurrent inference sessions from OOM-ing.
 # STT and LLM both need the GPU; they must not run simultaneously.
@@ -1047,6 +1052,8 @@ async def websocket_endpoint(websocket: WebSocket):
             timer.set("eot_wait_ms", round(commit.wait_ms))
             timer.set("eot_resumes", commit.resumes)
         timer.set("heard_during_playback", utterance_during_playback)
+        timer.set("barge_checks", barge_checks)
+        timer.set("barge_rejects", barge_rejects)
         timer.set("mic_gaps", mic_gaps)
         timer.set("mic_gap_max_ms", round(mic_gap_max_s * 1000))
         _reset_mic_gaps()
@@ -1060,6 +1067,14 @@ async def websocket_endpoint(websocket: WebSocket):
         settings.echo.barge_in_min_ms / 1000 * settings.audio.input_sample_rate / _CHUNK_SAMPLES))
     barge_pending = False
     utterance_during_playback = False
+    # Barge-in verification (settings.echo.verify_barge_in): the running
+    # Whisper check, how much of speech_buffer it covered, and an utterance
+    # that ended while its check was still running (chunks, end time).
+    barge_check: Future | None = None
+    barge_checked_upto = 0
+    barge_deferred: tuple[list[np.ndarray], float] | None = None
+    barge_checks = 0
+    barge_rejects = 0
 
     # Mic-delivery diagnostics since the last committed turn (counts and
     # durations only).
@@ -1068,8 +1083,82 @@ async def websocket_endpoint(websocket: WebSocket):
     last_chunk_t: float | None = None
 
     def _reset_mic_gaps() -> None:
-        nonlocal mic_gaps, mic_gap_max_s
+        nonlocal mic_gaps, mic_gap_max_s, barge_checks, barge_rejects
         mic_gaps, mic_gap_max_s = 0, 0.0
+        barge_checks, barge_rejects = 0, 0
+
+    def _end_utterance(captured: list[np.ndarray], end_t: float) -> None:
+        """Hand a finished utterance to the end-of-turn gate, or commit it."""
+        if gate is not None and len(captured) >= MIN_SPEECH_BUFFER_CHUNKS:
+            # Ask Smart Turn whether this is the end of the turn or a pause;
+            # decided by gate.poll() on the following chunks / timer ticks.
+            gate.begin(captured, end_t)
+        else:
+            _commit_turn(captured, end_t)
+
+    def _interrupt_maya(reason: str) -> None:
+        """Stop the running pipeline and the queued playback."""
+        interrupt_event.set()
+        audio_service.clear_buffer()
+        logger.info("VAD: user interrupted Maya (%s) — signalling pipeline stop.", reason)
+
+    def _advance_barge_in() -> None:
+        """Decide whether a sound heard while Maya speaks is the user.
+
+        Called on every chunk while a candidate is open. The candidate is
+        either still being spoken (speech_buffer) or already ended and waiting
+        for its check (barge_deferred).
+        """
+        nonlocal barge_pending, barge_check, barge_checked_upto, barge_deferred
+        nonlocal barge_checks, barge_rejects
+        if not audio_service.is_playing:
+            # Maya finished first: nothing left to protect.
+            barge_pending, barge_check = False, None
+            if inference_lock.locked():
+                _interrupt_maya("Maya had finished speaking")
+            if barge_deferred is not None:
+                deferred, barge_deferred = barge_deferred, None
+                _end_utterance(*deferred)
+            return
+        if barge_check is not None:
+            if not barge_check.done():
+                return
+            future, barge_check = barge_check, None
+            try:
+                text = future.result()
+            except Exception:  # noqa: BLE001 — a failed check must not stop Maya
+                logger.warning("Barge-in check failed — treating the sound as noise.", exc_info=True)
+                text = ""
+            overlap = echo_overlap(text, spoken_log.recent_words())
+            if text.strip() and overlap < settings.echo.text_match:
+                barge_pending = False
+                _interrupt_maya(f"verified, {len(text.split())} word(s)")
+                if barge_deferred is not None:
+                    deferred, barge_deferred = barge_deferred, None
+                    _end_utterance(*deferred)
+                return
+            barge_rejects += 1
+            logger.info("VAD: sound during Maya's reply was not the user (%s) — she keeps talking.",
+                        "no words" if not text.strip() else f"{overlap:.0%} her own words")
+            if barge_deferred is not None:
+                barge_deferred, barge_pending = None, False
+            return
+        if barge_deferred is not None:
+            # Ended before it was long enough to check: echo or a short noise.
+            logger.info("VAD: ignored a short sound while Maya was speaking.")
+            barge_deferred, barge_pending = None, False
+            return
+        if len(speech_buffer) - barge_checked_upto < barge_in_chunks:
+            return
+        if not settings.echo.verify_barge_in:
+            barge_pending = False
+            _interrupt_maya(f"{settings.echo.barge_in_min_ms} ms of speech")
+            return
+        audio = np.concatenate(speech_buffer[-BARGE_CHECK_MAX_CHUNKS:])
+        barge_checked_upto = len(speech_buffer)
+        barge_checks += 1
+        barge_check = _barge_executor.submit(
+            stt_service.transcribe, audio, settings.audio.input_sample_rate)
 
     async def _poll_gate_on_timer() -> None:
         """Decide held turns on time even when mic chunks stop arriving."""
@@ -1086,6 +1175,7 @@ async def websocket_endpoint(websocket: WebSocket):
                     _commit_turn(commit.chunks, commit.end_t, commit)
 
     gate_task: asyncio.Task | None = None
+    echo_recorder: SessionRecorder | None = None
     # Opt-in calibration recording (MAYA_RECORD_INPUT=1); None when off.
     recorder: SessionRecorder | None = None
     if settings.audio.record_input:
@@ -1121,6 +1211,12 @@ async def websocket_endpoint(websocket: WebSocket):
         if gate is not None:
             gate_task = asyncio.create_task(_poll_gate_on_timer())
         echo = echo_canceller_factory()
+        if recorder is not None and echo is not None and hasattr(echo, "tap"):
+            # Diagnostics: raw mic | Maya's playback as fed to AEC3 | cleaned.
+            echo_recorder = SessionRecorder(
+                Path(settings.audio.record_dir) / f"{session_id}.echo.wav",
+                settings.audio.input_sample_rate, channels=3)
+            echo.tap = lambda mic, ref, out: echo_recorder.write(np.stack([mic, ref, out], axis=1))
 
         while True:
             # ----------------------------------------------------------
@@ -1199,6 +1295,8 @@ async def websocket_endpoint(websocket: WebSocket):
             # 3. VAD processing
             # ----------------------------------------------------------
             speech_status = vad.process_chunk(audio_chunk)
+            if barge_deferred is not None and not speech_status:
+                _advance_barge_in()
 
             resumed: list[np.ndarray] = []
             if gate is not None and gate.held:
@@ -1215,10 +1313,15 @@ async def websocket_endpoint(websocket: WebSocket):
                 playing = audio_service.is_playing
                 if not resumed:
                     utterance_during_playback = playing
-                if playing:
-                    # Maya is talking: wait until this has lasted long enough
-                    # to be the user, not her own echo or a short noise.
+                if barge_deferred is not None:
+                    # The sound resumed while its check runs: one candidate.
+                    resumed = barge_deferred[0] + resumed
+                    barge_deferred = None
+                elif playing:
+                    # Maya is talking: only a candidate until it is long
+                    # enough and (if verifying) transcribes as the user.
                     barge_pending = True
+                    barge_check, barge_checked_upto = None, 0
                 elif inference_lock.locked():
                     # Maya is still thinking: stop that pipeline; the new
                     # speech is processed once the lock is released.
@@ -1235,33 +1338,18 @@ async def websocket_endpoint(websocket: WebSocket):
                 is_speaking = False
                 captured_buffer = speech_buffer.copy()
                 speech_buffer = []
-                if barge_pending:
-                    barge_pending = False
-                    if audio_service.is_playing:
-                        logger.info("VAD: ignored %d ms of sound while Maya was speaking "
-                                    "(echo or noise).", len(captured_buffer) * _CHUNK_SAMPLES
-                                    * 1000 // settings.audio.input_sample_rate)
-                        continue
-                if gate is not None and len(captured_buffer) >= MIN_SPEECH_BUFFER_CHUNKS:
-                    # Ask Smart Turn whether this is the end of the turn or a
-                    # pause; decided by gate.poll() on the following chunks.
-                    gate.begin(captured_buffer, end_t)
-                else:
-                    _commit_turn(captured_buffer, end_t)
+                if barge_pending and audio_service.is_playing:
+                    # Still unconfirmed: wait for its check (or drop it).
+                    barge_deferred = (captured_buffer, end_t)
+                    _advance_barge_in()
+                    continue
+                barge_pending = False
+                _end_utterance(captured_buffer, end_t)
 
             elif is_speaking:
                 speech_buffer.append(audio_chunk)
-                if barge_pending and (len(speech_buffer) >= barge_in_chunks
-                                      or not audio_service.is_playing):
-                    # Long enough to be the user (or Maya has finished): the
-                    # user is interrupting. Stop the running pipeline and the
-                    # queued playback (a long reply can be queued well past
-                    # the end of generation).
-                    barge_pending = False
-                    if audio_service.is_playing or inference_lock.locked():
-                        interrupt_event.set()
-                        audio_service.clear_buffer()
-                        logger.info("VAD: user interrupted Maya — signalling pipeline stop.")
+                if barge_pending:
+                    _advance_barge_in()
 
                 # Anti-OOM guard: 500 × 512 samples @ 16kHz = ~16 seconds
                 if len(speech_buffer) > MAX_SPEECH_BUFFER_CHUNKS:
@@ -1293,8 +1381,14 @@ async def websocket_endpoint(websocket: WebSocket):
             _active_connections.pop(client_ip, None)
         else:
             _active_connections[client_ip] = count - 1
+        # Hang-up: Maya stops now, not at the end of her reply. The running
+        # pipeline exits at its next sentence; queued audio is dropped.
+        interrupt_event.set()
+        audio_service.clear_buffer()
         if recorder is not None:
             recorder.close()
+        if echo_recorder is not None:
+            echo_recorder.close()
         if gate_task is not None:
             gate_task.cancel()
         if echo is not None:

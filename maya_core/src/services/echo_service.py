@@ -35,7 +35,7 @@ import re
 import threading
 import time
 from collections import deque
-from typing import Protocol
+from typing import Callable, Protocol
 
 import numpy as np
 
@@ -194,6 +194,9 @@ class WebRtcEchoCanceller:
         self._in_t: float | None = None  # time of self._in[0]
         # One frame of priming so a full chunk is always ready to return.
         self._out = np.zeros(FRAME_SAMPLES, dtype=np.float32)
+        # Optional diagnostics hook, called per 10 ms frame with
+        # (raw mic, reference as fed to AEC3, cleaned mic).
+        self.tap: Callable[[np.ndarray, np.ndarray, np.ndarray], None] | None = None
 
     def _frame(self, samples: np.ndarray) -> object:
         pcm = (np.clip(samples, -1.0, 1.0) * 32767.0).astype(np.int16)
@@ -209,11 +212,15 @@ class WebRtcEchoCanceller:
         done: list[np.ndarray] = []
         while self._in.size >= FRAME_SAMPLES:
             mic = self._in[:FRAME_SAMPLES]
-            self._apm.process_reverse_stream(self._frame(self._reference.read(self._in_t, FRAME_SAMPLES)))
+            ref = self._reference.read(self._in_t, FRAME_SAMPLES)
+            self._apm.process_reverse_stream(self._frame(ref))
             frame = self._frame(mic)
             self._apm.set_stream_delay_ms(0)  # AEC3 estimates the delay itself
             self._apm.process_stream(frame)
-            done.append(np.frombuffer(bytes(frame.data), dtype=np.int16).astype(np.float32) / 32767.0)
+            cleaned = np.frombuffer(bytes(frame.data), dtype=np.int16).astype(np.float32) / 32767.0
+            done.append(cleaned)
+            if self.tap is not None:
+                self.tap(mic, ref, cleaned)
             self._in = self._in[FRAME_SAMPLES:]
             self._in_t += FRAME_SAMPLES / SAMPLE_RATE
         if done:

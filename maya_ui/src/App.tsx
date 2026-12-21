@@ -201,9 +201,12 @@ function App() {
 
     workletNode.port.onmessage = (event: MessageEvent<Float32Array>) => {
       // Always send audio — even when Maya is speaking — so VAD can detect
-      // interrupts. The mute flag only suppresses user's own awareness.
-      if (ws.readyState === WebSocket.OPEN && !isMutedRef.current) {
-        ws.send(event.data.buffer)
+      // interrupts. While muted, send silence of the same length instead of
+      // nothing: the server's VAD needs ~300 ms of silence to end a turn, so
+      // stopping the stream mid-turn left it waiting until the user unmuted
+      // and made a sound.
+      if (ws.readyState === WebSocket.OPEN) {
+        ws.send(isMutedRef.current ? new Float32Array(event.data.length).buffer : event.data.buffer)
       }
     }
   }

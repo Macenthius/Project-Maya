@@ -666,6 +666,7 @@ Python: 3.10+ (.venv is 3.12; system Python may differ)
 | 2026-12-21 | n_ctx 2048→4096, max_tokens 200→400, history trimmed by character budget in batches (was last 10 exchanges), repeat_penalty 1.1 | 10 exchanges felt cut short. KV 56 KB/token: +112 MB; measured peak 5.2–5.7 GB of 6.1 GB. Batch trimming keeps the cached prefix valid between trims |
 | 2026-12-21 | End-of-turn hold counts wall-clock time too and is polled on a 50 ms timer; mic chunk gaps (>0.3 s) and event-loop stalls are logged | Session cfaa0397: holds meant to last ≤2 s took 12–26 s because mic chunks arrived ~2/s and the gate only advanced per chunk. Cause (browser vs server) unknown; gap/lag logs will tell |
 | 2026-12-21 | Echo guards: WebRTC AEC3 (livekit APM, CPU) on the mic with Maya's playback as reference; barge-in needs 400 ms of speech while she plays; transcripts made of her own recent words are dropped | Session cfaa0397 on laptop speakers: Maya cut herself off 0.2–1 s into 3 replies in a row. Browser AEC cannot see audio the Rust engine plays. Offline: 29–36 dB echo reduction with unknown delay; 0.64 ms per 32 ms chunk |
+| 2026-12-21 | Barge-in verified by Whisper (MAYA_BARGE_IN_VERIFY=1): stop Maya only for real words that are not hers; mic sends silence while muted; hang-up stops playback | Session bb042d25: echo still cut off 10/19 replies in the real room (AEC3 fine offline); all transcribed as nothing or her own words. Costs ~1.5–2 s of barge-in latency. Muting stopped the stream, so turns could not end until unmute + a sound |
 
 ---
 

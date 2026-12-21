@@ -24,7 +24,7 @@ Only the LLM uses the GPU (about 4.8 GB). Speech recognition, end-of-turn detect
 
 ### Not hearing herself
 
-On speakers the mic also picks up Maya's voice. The server knows exactly what it is playing, so it removes that from the mic stream with WebRTC's echo canceller (AEC3) before anything listens to it. While she is talking, you have to speak for 0.4 s before she stops, so short noises don't cut her off. If some of her own words still get through, the transcript is compared with what she just said and dropped.
+On speakers the mic also picks up Maya's voice. The server knows exactly what it is playing, so it removes that from the mic stream with WebRTC's echo canceller (AEC3) before anything listens to it. While she is talking, a sound only stops her once it has lasted 0.4 s and Whisper has heard real words in it that are not her own; that check takes about 2 s on the CPU. Echo that gets past the canceller (no words, or her own words) never cuts her off. Hanging up stops her immediately.
 
 ### Turn taking
 
@@ -85,7 +85,8 @@ Settings come from environment variables, then a `.env` file in the repo root, t
 | `MAYA_TURN_MAX_PAUSE_MS` | `2000` | Longest silence before Maya answers anyway |
 | `MAYA_VAD_SILENCE_MS` | 300 / 500 | Silence that ends speech (with / without Smart Turn) |
 | `MAYA_ECHO_CANCEL` | `1` | Removes Maya's own voice from the mic (needs the `livekit` package) |
-| `MAYA_BARGE_IN_MIN_MS` | `400` | How long you must talk over Maya before she stops |
+| `MAYA_BARGE_IN_MIN_MS` | `400` | How long you must talk over Maya before she checks whether to stop |
+| `MAYA_BARGE_IN_VERIFY` | `1` | Stop only for real words that are not hers (`0`: duration alone, faster but echo can cut her off) |
 | `MAYA_RECORD_INPUT` | `0` | `1` saves your mic input to `logs/recordings/` for tuning |
 | `MAYA_STT_MODEL` / `MAYA_STT_DEVICE` | `small` / `cpu` | Whisper model and device |
 | `MAYA_LLM_CTX` | `4096` | LLM context: how much of the conversation Maya remembers |

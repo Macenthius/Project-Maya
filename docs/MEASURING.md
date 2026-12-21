@@ -96,6 +96,7 @@ Echo guards (Maya hearing herself on speakers):
 |---|---|
 | `heard_during_playback` | the utterance started while Maya was speaking |
 | `echo_overlap` | for those, the fraction of the transcript's words that Maya had just said |
+| `barge_checks` / `barge_rejects` | since the previous turn: sounds during Maya's replies that were transcribed to decide whether to stop her, and how many were not the user (no words, or her own) |
 | `status: "echo"` | dropped as Maya's own voice (`echo_overlap` ≥ `MAYA_ECHO_TEXT_MATCH`); not a user turn |
 
 The header line has `echo_cancel` (WebRTC AEC3 on/off) and `barge_in_min_ms`. Sounds shorter than `barge_in_min_ms` while Maya is speaking are ignored and leave no record; the server log says "ignored ... while Maya was speaking".
