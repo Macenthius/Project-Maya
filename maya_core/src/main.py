@@ -167,7 +167,7 @@ async def lifespan(app: FastAPI):
         logger.info("All model files found under %s", MODELS_DIR)
 
     # Audio output
-    audio_service = AudioService()
+    audio_service = AudioService(device_poll_s=settings.audio.device_poll_s)
     audio_service.start()
 
     # VAD — model is loaded lazily inside VADEngine.__init__; instantiate per-session
@@ -268,6 +268,8 @@ def _timing_header() -> dict:
         "tts_voice": settings.tts.voice,
         "rust_audio": _RUST_AUDIO_AVAILABLE,
         "device_sample_rate": audio_service.device_sample_rate,
+        "audio_device": audio_service.device_name,
+        "audio_device_poll_s": settings.audio.device_poll_s,
         "nvml": vram_reader.available,
         "vram_mb_at_start": vram_reader.used_mb(),
         **vram_reader.gpu_info(),
@@ -406,6 +408,13 @@ def _finish_turn_timing(timer: TurnTimer) -> None:
         # Sanity check: an onset before this turn's audio was queued is stale.
         if audible is not None and enqueued is not None and audible >= enqueued:
             timer.mark_at("audible", audible, once=True)
+        # Output device that played this turn (speakers vs. headphones vs.
+        # Bluetooth differ a lot in output latency). A device name, not user data.
+        timer.set("audio_device", audio_service.device_name)
+        timer.set("device_sample_rate", audio_service.device_sample_rate)
+        start_switches = timer.value("device_switches_at_start")
+        if start_switches is not None:
+            timer.set("device_switched", audio_service.device_switches != start_switches)
         turn_log.write(timer.to_record())
 
     if _timing_settle_s > 0 and timer.has("first_enqueued"):
@@ -513,6 +522,9 @@ async def _run_turn(
         timer.mark("lock_acquired")
         _turns_started += 1
         timer.set("server_turn", _turns_started)  # 1 = first turn since server start
+        # Lets the record flag an output-device switch during this turn: its
+        # buffered audio was dropped, so its audio timing is not comparable.
+        timer.set("device_switches_at_start", audio_service.device_switches)
         timer.vram("lock_acquired")
 
         # ------------------------------------------------------------------

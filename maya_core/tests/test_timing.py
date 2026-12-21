@@ -209,6 +209,9 @@ class TestTurnRecordEndToEnd:
         assert "tough" not in raw  # from the mocked LLM reply
 
         assert record["values"]["status"] == "ok"
+        # Output device fields (mock engine has no name; no switch happened).
+        assert record["values"]["audio_device"] == ""
+        assert record["values"]["device_switched"] is False
         assert record["values"]["utterance_chunks"] == 4
         assert record["values"]["audio_s"] == round(4 * 512 / 16000, 3)
         assert record["values"]["tts_first_audio_s"] == round(2400 / 24000, 3)

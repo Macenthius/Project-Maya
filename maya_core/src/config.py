@@ -62,6 +62,11 @@ class AudioConfig(BaseModel):
     # Kokoro TTS native output rate — Rust engine resamples this to device rate
     tts_sample_rate: int = 24_000
 
+    # Seconds between checks of the system default output device. When it
+    # changes (headphones plugged in, Bluetooth connected) the Rust engine
+    # reopens its stream there. 0 disables the check (stay on the start device).
+    device_poll_s: float = float(os.environ.get("MAYA_AUDIO_DEVICE_POLL_S", "1.0"))
+
     channels: int = 1
     # Mic chunk size: 512 samples @ 16kHz = 32ms per chunk
     chunk_size: int = 512

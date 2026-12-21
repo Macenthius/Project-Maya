@@ -13,7 +13,15 @@ Protocol (what Python calls on the Rust engine):
   engine.write_resampled(data_list, 24000)   — resample + play (list path)
   engine.write_numpy(np_array, 24000)        — resample + play (zero-copy)
   engine.device_sample_rate()               — query device Hz
+  engine.refresh_output_device()            — follow the default device (optional)
   engine.stop()                              — close stream
+
+Device following:
+  Windows has no device-change callback in cpal, so the audio thread asks the
+  engine every device_poll_s seconds whether the default output device changed
+  (headphones plugged in, Bluetooth connected, device unplugged). The engine
+  reopens its stream on the new default. Older builds and the mock lack the
+  method, and then the stream stays on the device it started on.
 
 Thread-safety note:
   The Rust AudioEngine is marked #[pyclass(unsendable)] — PyO3 panics if any
@@ -28,6 +36,7 @@ Thread-safety note:
 import logging
 import queue
 import threading
+import time
 from typing import Any, Callable, Protocol
 
 import numpy as np
@@ -85,10 +94,22 @@ class AudioService:
     Rust engine, which handles resampling (24kHz → device rate).
     """
 
-    def __init__(self) -> None:
+    def __init__(self, device_poll_s: float = 1.0) -> None:
+        """Create the service and its audio thread.
+
+        Args:
+            device_poll_s: Seconds between default-output-device checks
+                (0 disables following the default device).
+        """
         self._running = False
         self._cmd_queue: queue.Queue = queue.Queue()
         self._device_sample_rate: int = 48_000  # Updated after start()
+        self._device_poll_s = device_poll_s
+        # Written only by the audio thread; read elsewhere for logs/records.
+        self._device_name: str = ""
+        self.device_switches: int = 0
+        # Avoids logging the same reopen failure every poll.
+        self._device_error_logged = False
 
         # The audio thread is created here but the engine is instantiated inside
         # the thread itself so the thread ID is the engine's owner thread.
@@ -133,10 +154,26 @@ class AudioService:
             logger.error("AudioService: engine.start() failed: %s", exc)
             return
 
+        self._device_name = self._engine_device_name(engine)
         self._started_event.set()  # Unblock AudioService.start()
 
+        polling = self._device_poll_s > 0 and hasattr(engine, "refresh_output_device")
+        next_poll = time.monotonic() + self._device_poll_s
+
         while True:
-            cmd = self._cmd_queue.get()
+            # Without polling, block until a command arrives. With polling,
+            # wake up at least every device_poll_s to check the default device
+            # (also checked between commands, so a busy queue cannot delay it).
+            timeout = max(0.0, next_poll - time.monotonic()) if polling else None
+            try:
+                cmd = self._cmd_queue.get(timeout=timeout)
+            except queue.Empty:
+                cmd = None
+            if polling and time.monotonic() >= next_poll:
+                self._poll_output_device(engine)
+                next_poll = time.monotonic() + self._device_poll_s
+            if cmd is None:
+                continue
             if cmd is _STOP_SENTINEL:
                 break
 
@@ -169,6 +206,37 @@ class AudioService:
             engine.stop()
         except Exception as exc:
             logger.error("AudioService: engine.stop() failed: %s", exc)
+
+    def _poll_output_device(self, engine: Any) -> None:
+        """Ask the engine to follow the default output device (audio thread only)."""
+        try:
+            switched = engine.refresh_output_device()
+        except Exception as exc:
+            if not self._device_error_logged:
+                logger.error("AudioService: could not open the new output device: %s", exc)
+                self._device_error_logged = True
+            return
+        self._device_error_logged = False
+        if not switched:
+            return
+        self.device_switches += 1
+        self._device_sample_rate = engine.device_sample_rate()
+        old, self._device_name = self._device_name, self._engine_device_name(engine)
+        logger.info(
+            "AudioService: output device switched '%s' -> '%s' (%d Hz).",
+            old,
+            self._device_name,
+            self._device_sample_rate,
+        )
+
+    @staticmethod
+    def _engine_device_name(engine: Any) -> str:
+        """Engine's current output device name, or "" if it cannot tell."""
+        try:
+            return str(engine.output_device_name()) if hasattr(engine, "output_device_name") else ""
+        except Exception:
+            logger.warning("AudioService: output_device_name() failed", exc_info=True)
+            return ""
 
     # ------------------------------------------------------------------
     # Public API — safe to call from any thread.
@@ -258,6 +326,11 @@ class AudioService:
     def device_sample_rate(self) -> int:
         """Return the hardware device's native sample rate."""
         return self._device_sample_rate
+
+    @property
+    def device_name(self) -> str:
+        """Name of the output device in use ("" for the mock or old builds)."""
+        return self._device_name
 
 
 # ---------------------------------------------------------------------------

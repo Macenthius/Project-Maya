@@ -646,6 +646,7 @@ Python: 3.10+ (currently 3.14 in system, but .venv may differ)
 | 2026-04-05 | Mood detection: client-side keyword matching, not LLM inference | Avoids extra GPU inference cost; good enough for ambient UX; classifies on last 3 user messages to weight recency |
 | 2026-04-05 | Session recap: computed before messages cleared in toggleSession | exchangeCount + durationMs captured from live state before setMessages([]) fires; shown as card above transcript area |
 | 2026-12-19 | STT unloaded per turn only when it may be on the GPU (MAYA_STT_UNLOAD_EACH_TURN=auto/always/never) | Unloading a CPU STT frees no VRAM and forces a reload every turn; always/never kept for A/B latency tests |
+| 2026-12-21 | Audio output follows the Windows default device by polling (MAYA_AUDIO_DEVICE_POLL_S=1.0) | cpal has no device-change event; a ~2 ms check per second on the audio thread reopens the stream on the new default and drops audio buffered at the old device's rate |
 
 ---
 

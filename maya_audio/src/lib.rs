@@ -103,6 +103,12 @@ struct AudioEngine {
     /// sample after an empty buffer reached the device. 0 = not recorded since
     /// the last arm_audible(). Written by the cpal callback, read by Python.
     audible_ns: Arc<AtomicU64>,
+    /// Device switching: name of the device the stream was opened on ("" =
+    /// never started, or stopped on purpose — then no automatic reopen).
+    device_name: String,
+    /// Device switching: set by the cpal error callback (e.g. the device was
+    /// unplugged), so refresh_output_device() reopens the stream.
+    stream_failed: Arc<AtomicBool>,
 }
 
 #[pymethods]
@@ -119,6 +125,8 @@ impl AudioEngine {
             mute_flag: Arc::new(AtomicBool::new(false)),
             clock_origin: Instant::now(),
             audible_ns: Arc::new(AtomicU64::new(0)),
+            device_name: String::new(),
+            stream_failed: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -136,12 +144,12 @@ impl AudioEngine {
             .default_output_device()
             .ok_or_else(|| pyo3::exceptions::PyRuntimeError::new_err("No output device found"))?;
 
-        println!(
-            "[maya_audio] Using output device: {}",
-            output_device
-                .name()
-                .unwrap_or_else(|_| "Unknown".to_string())
-        );
+        let device_name = output_device
+            .name()
+            .unwrap_or_else(|_| "Unknown".to_string());
+        println!("[maya_audio] Using output device: {}", device_name);
+        self.device_name = device_name;
+        self.stream_failed.store(false, Ordering::Release);
 
         let default_config = output_device.default_output_config().map_err(|e| {
             pyo3::exceptions::PyRuntimeError::new_err(format!(
@@ -165,7 +173,13 @@ impl AudioEngine {
         let (producer, mut consumer) = HeapRb::<f32>::new(buffer_size).split();
         self.output_producer = Some(producer);
 
-        let err_fn = |err| eprintln!("[maya_audio] Stream error: {}", err);
+        // A stream error (e.g. device unplugged) marks the stream as failed so
+        // the next refresh_output_device() reopens it on the current default.
+        let stream_failed_cb = Arc::clone(&self.stream_failed);
+        let err_fn = move |err| {
+            eprintln!("[maya_audio] Stream error: {}", err);
+            stream_failed_cb.store(true, Ordering::Release);
+        };
         let channels = output_config.channels as usize;
 
         // Clone the mute flag for use in the callback (the callback owns this clone).
@@ -464,18 +478,70 @@ impl AudioEngine {
 
     /// Stops the output stream and releases hardware resources.
     fn stop(&mut self) -> PyResult<()> {
-        // Clear mute flag before stopping so it's in a clean state if restarted
+        self.close_stream();
+        // Stopped on purpose: refresh_output_device() must not reopen it.
+        self.device_name.clear();
+        println!("[maya_audio] Speaker output stream stopped.");
+        Ok(())
+    }
+
+    /// Follow the system's default output device (headphones, speakers, ...).
+    ///
+    /// Call periodically from the owner thread. If the Windows default output
+    /// device changed, or the current stream reported an error (device
+    /// unplugged), the stream is closed and reopened on the current default.
+    /// Audio still buffered for the old device is dropped: it was resampled for
+    /// the old device's rate and would play at the wrong speed on the new one.
+    ///
+    /// Returns: true if the stream was reopened on a (possibly new) device.
+    /// Raises: RuntimeError if reopening failed; the next call retries.
+    fn refresh_output_device(&mut self) -> PyResult<bool> {
+        if self.device_name.is_empty() {
+            return Ok(false); // never started, or stopped on purpose
+        }
+        let current = match cpal::default_host()
+            .default_output_device()
+            .and_then(|d| d.name().ok())
+        {
+            Some(name) => name,
+            None => return Ok(false), // no output device right now; keep trying
+        };
+        let failed = self.stream_failed.load(Ordering::Acquire);
+        if self.running && !failed && current == self.device_name {
+            return Ok(false);
+        }
+
+        println!(
+            "[maya_audio] Output device change: '{}' -> '{}'{}. Reopening stream.",
+            self.device_name,
+            current,
+            if failed { " (stream error)" } else { "" }
+        );
+        self.close_stream();
+        // start() opens the current default device. If it fails, running stays
+        // false and device_name keeps the old name, so the next call retries.
+        self.start()?;
+        Ok(true)
+    }
+
+    /// Name of the output device the stream is playing on ("" if not started).
+    fn output_device_name(&self) -> String {
+        self.device_name.clone()
+    }
+}
+
+impl AudioEngine {
+    /// Drop the stream, ring buffer and resampler. The resampler must go too:
+    /// its ratio depends on the device rate, which may differ after a switch.
+    fn close_stream(&mut self) {
+        // Clear mute flag so the next stream starts in a clean state
         self.mute_flag.store(false, Ordering::Release);
         self.output_stream = None;
         self.output_producer = None;
         self.resampler = None;
         self.running = false;
-        println!("[maya_audio] Speaker output stream stopped.");
-        Ok(())
     }
-}
 
-impl AudioEngine {
     /// Ensure the cached SincFixedIn resampler is built for the given input_rate.
     ///
     /// Resampler is rebuilt if input_rate changes (should not happen in practice —

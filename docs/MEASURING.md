@@ -57,6 +57,12 @@ The server appends one JSON line per turn to `logs/turns.jsonl`. The `logs/` fol
    | `MAYA_TIMING_LOG=<path>` | Writes the log to another file |
    | `MAYA_GPU_INDEX=<n>` | Chooses the NVML GPU |
 
+## Output device (speakers, headphones, Bluetooth)
+
+The server follows the Windows default output device. It checks about once a second (`MAYA_AUDIO_DEVICE_POLL_S`; set it to `0` to stay on the start device). When you plug in headphones or connect Bluetooth, the audio switches there within about a second. Audio that was already buffered for the old device is dropped.
+
+Each turn record stores `audio_device` and `device_sample_rate`. Output latency differs a lot between devices, and Bluetooth adds the most, so compare turns from the same device only. Turns with `device_switched: true` had their audio cut by a switch. Leave them out of latency numbers.
+
 ## How to record 30 warm turns
 
 1. Start from a clean log, so the summary only shows this run: move or delete `logs\turns.jsonl`.
