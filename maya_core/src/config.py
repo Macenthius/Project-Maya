@@ -107,6 +107,13 @@ class AudioConfig(BaseModel):
     # reopens its stream there. 0 disables the check (stay on the start device).
     device_poll_s: float = float(os.environ.get("MAYA_AUDIO_DEVICE_POLL_S", "1.0"))
 
+    # Opt-in: save the mic audio each session sends (after the browser's echo
+    # cancellation / noise suppression) to record_dir/<session>.wav, for VAD
+    # calibration with scripts/vad_harness.py. Stores the user's voice — off
+    # by default, local only (logs/ is git-ignored).
+    record_input: bool = os.environ.get("MAYA_RECORD_INPUT", "0") == "1"
+    record_dir: str = os.environ.get("MAYA_RECORD_DIR", str(REPO_ROOT / "logs" / "recordings"))
+
     channels: int = 1
     # Mic chunk size: 512 samples @ 16kHz = 32ms per chunk
     chunk_size: int = 512

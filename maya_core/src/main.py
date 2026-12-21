@@ -59,6 +59,7 @@ from src.services.audio_service import _RUST_AUDIO_AVAILABLE, AudioService
 from src.services.llm_service import LLMService
 from src.services.stt_service import STTService
 from src.services.tts_service import TTSService
+from src.recording import SessionRecorder
 from src.timing import AudibleProbe, TurnLog, TurnTimer, VramReader
 
 # ---------------------------------------------------------------------------
@@ -240,6 +241,11 @@ async def lifespan(app: FastAPI):
     if turn_log.enabled:
         logger.info("Per-turn timing log: %s", turn_log.path)
     turn_log.write_header(_timing_header())
+    if settings.audio.record_input:
+        logger.warning(
+            "MAYA_RECORD_INPUT=1: saving microphone input of every session to %s",
+            settings.audio.record_dir,
+        )
     _timing_settle_s = settings.timing.settle_s if _RUST_AUDIO_AVAILABLE else 0.0
 
     logger.info("Maya Core ready. Listening on ws://%s:%d/ws", settings.host, settings.websocket_port)
@@ -913,6 +919,13 @@ async def websocket_endpoint(websocket: WebSocket):
     # a per-session turn counter. Turn ID = "<session>-<n>".
     session_id = uuid.uuid4().hex[:8]
     session_turns = 0
+    # Opt-in calibration recording (MAYA_RECORD_INPUT=1); None when off.
+    recorder: SessionRecorder | None = None
+    if settings.audio.record_input:
+        recorder = SessionRecorder(
+            Path(settings.audio.record_dir) / f"{session_id}.wav",
+            settings.audio.input_sample_rate,
+        )
 
     try:
         # Per-session VAD init is inside try so the finally always decrements
@@ -978,6 +991,8 @@ async def websocket_endpoint(websocket: WebSocket):
 
             if audio_chunk.size == 0:
                 continue
+            if recorder is not None:
+                recorder.write(audio_chunk)
 
             # ----------------------------------------------------------
             # 2. Volume metric → frontend visualiser
@@ -1048,6 +1063,8 @@ async def websocket_endpoint(websocket: WebSocket):
             _active_connections.pop(client_ip, None)
         else:
             _active_connections[client_ip] = count - 1
+        if recorder is not None:
+            recorder.close()
         # Cancel any pending interrupt task to avoid it running after disconnect
         if pending_turn is not None and pending_turn.task is not None \
                 and not pending_turn.task.done():
