@@ -649,6 +649,9 @@ Python: 3.10+ (currently 3.14 in system, but .venv may differ)
 | 2026-12-21 | Audio output follows the Windows default device by polling (MAYA_AUDIO_DEVICE_POLL_S=1.0) | cpal has no device-change event; a ~2 ms check per second on the audio thread reopens the stream on the new default and drops audio buffered at the old device's rate |
 | 2026-12-21 | Paced writes into the 10 s ring buffer (wait for free_frames, ~1 s pieces) | Long replies overflowed it and push_slice dropped 60 s of speech in one session (skipped words); barge-in now also clears queued playback |
 | 2026-12-21 | VAD end-of-speech silence 500 ms (MAYA_VAD_SILENCE_MS); merge a turn into the next if Maya has not spoken | Silero default 100 ms split messages at every breath; cancelled halves were lost. +400 ms per turn latency |
+| 2026-12-21 | Silero VAD pinned to pip silero-vad==6.3 (was unpinned torch.hub master, 6.2.1); .env is now actually loaded | 6.3: fewer false positives, better short-pause handling; hub master could change under us. Real env vars win over .env |
+| 2026-12-21 | VAD threshold is tuned per user with scripts/vad_harness.py on opt-in recordings (MAYA_RECORD_INPUT=1) | Threshold depends on mic + room; harness replays real Silero on recorded audio vs Whisper word times (trimmed to above-noise-floor frames) and writes MAYA_VAD_THRESHOLD to .env |
+| 2026-12-21 | Smart Turn v3.2 (CPU ONNX) decides end of turn after 300 ms VAD silence; hold up to MAYA_TURN_MAX_PAUSE_MS=2000 total | Silence cannot tell a thinking pause from a finished turn. ~20-90 ms CPU, 0 VRAM. Features via faster-whisper FeatureExtractor (matches HF to 1e-6) — no transformers dependency. Fails open to silence-only |
 
 ---
 

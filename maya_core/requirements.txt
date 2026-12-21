@@ -22,6 +22,10 @@ llama-cpp-python>=0.2.90
 # Model files must be downloaded separately via download_model.py
 kokoro-onnx>=0.4.0
 
+# ── End-of-turn detection — Smart Turn v3 ONNX (CPU, 0 VRAM) ────────────────
+# Also pulled in by kokoro-onnx; listed because src/services/turn_service.py uses it directly.
+onnxruntime>=1.17
+
 # ── FastAPI backend ──────────────────────────────────────────────────────────
 fastapi>=0.109.0
 uvicorn[standard]>=0.27.0

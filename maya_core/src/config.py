@@ -66,6 +66,12 @@ MODELS_DIR: Path = Path(os.environ.get("MAYA_MODELS_DIR", str(REPO_ROOT / "model
 LLM_MODEL_FILENAME = "qwen2.5-7b-instruct-q4_k_m.gguf"
 TTS_MODEL_FILENAME = "kokoro-v1.0.onnx"
 TTS_VOICES_FILENAME = "voices-v1.0.bin"
+TURN_MODEL_FILENAME = "smart-turn-v3.2-cpu.onnx"
+
+# Smart Turn end-of-turn detection, on by default.
+_TURN_DETECTOR_ON: bool = os.environ.get("MAYA_TURN_DETECTOR", "1") != "0"
+VAD_SILENCE_MS_WITH_TURN = 300  # silence before asking Smart Turn
+VAD_SILENCE_MS_WITHOUT_TURN = 500  # silence that ends a turn on its own
 
 
 def _model_path(env_var: str, filename: str) -> str:
@@ -135,10 +141,25 @@ class VADConfig(BaseModel):
     # Silence that ends an utterance. Silero's default (100 ms) cut users off
     # at every breath. Longer = fewer split messages but later replies: every
     # turn waits this long after the user stops before the pipeline starts.
-    min_silence_ms: int = int(os.environ.get("MAYA_VAD_SILENCE_MS", "500"))
+    # MAYA_VAD_SILENCE_MS wins when set; otherwise see silence_ms().
+    min_silence_ms_override: int | None = (
+        int(os.environ["MAYA_VAD_SILENCE_MS"]) if os.environ.get("MAYA_VAD_SILENCE_MS") else None
+    )
     # Longest single utterance before a forced flush (memory guard). 60 s of
     # 16 kHz float32 = 3.84 MB. faster-whisper handles this length in one call.
     max_utterance_s: float = float(os.environ.get("MAYA_VAD_MAX_UTTERANCE_S", "60"))
+
+    def silence_ms(self, turn_detector_active: bool) -> int:
+        """VAD end-of-speech silence for a session, in ms.
+
+        With Smart Turn active this silence only *asks* whether the turn is
+        over (the model decides), so it is shorter: 300 ms + ~200 ms of
+        inference ≈ the old 500 ms when the user is done. Without it (off, or
+        model file missing) the silence alone ends the turn: 500 ms.
+        """
+        if self.min_silence_ms_override is not None:
+            return self.min_silence_ms_override
+        return VAD_SILENCE_MS_WITH_TURN if turn_detector_active else VAD_SILENCE_MS_WITHOUT_TURN
 
 
 class STTConfig(BaseModel):
@@ -205,6 +226,26 @@ class TTSConfig(BaseModel):
     lang: str = "en-us"
 
 
+class TurnConfig(BaseModel):
+    """Smart Turn v3 end-of-turn detection (see src/services/turn_service.py).
+
+    VRAM: 0 — ~9 MB ONNX model on CPU, ~0.2 s per check.
+    After VAD silence, the model judges whether the user finished or is only
+    pausing. If pausing, Maya waits until the user speaks again (same
+    utterance) or the total silence reaches max_pause_ms.
+    """
+
+    enabled: bool = _TURN_DETECTOR_ON
+    model_path: str = _model_path("MAYA_TURN_MODEL_PATH", TURN_MODEL_FILENAME)
+    # Probability at or above which the turn counts as complete (upstream default 0.5).
+    threshold: float = float(os.environ.get("MAYA_TURN_THRESHOLD", "0.5"))
+    # Longest silence after the last word before Maya answers anyway, in ms
+    # (includes the VAD silence). Bounds the wait when the model is wrong.
+    max_pause_ms: int = int(os.environ.get("MAYA_TURN_MAX_PAUSE_MS", "2000"))
+    # ONNX Runtime intra-op threads; 0 = runtime default (all cores).
+    threads: int = int(os.environ.get("MAYA_TURN_THREADS", "0"))
+
+
 class TimingConfig(BaseModel):
     """Per-turn latency logging (see src/timing.py and docs/MEASURING.md).
 
@@ -231,6 +272,7 @@ class AppConfig(BaseModel):
     stt: STTConfig = STTConfig()
     llm: LLMConfig = LLMConfig()
     tts: TTSConfig = TTSConfig()
+    turn: TurnConfig = TurnConfig()
     timing: TimingConfig = TimingConfig()
     websocket_port: int = int(os.environ.get("MAYA_PORT", "8000"))
     host: str = os.environ.get("MAYA_HOST", "0.0.0.0")

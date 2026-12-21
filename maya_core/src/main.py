@@ -41,6 +41,7 @@ import os
 import platform
 import sys
 import threading
+import time
 import uuid
 from dataclasses import dataclass
 from concurrent.futures import ThreadPoolExecutor
@@ -59,8 +60,10 @@ from src.services.audio_service import _RUST_AUDIO_AVAILABLE, AudioService
 from src.services.llm_service import LLMService
 from src.services.stt_service import STTService
 from src.services.tts_service import TTSService
+from src.services.turn_service import TurnDetector, create_turn_detector
 from src.recording import SessionRecorder
 from src.timing import AudibleProbe, TurnLog, TurnTimer, VramReader
+from src.turn_gate import EndOfTurnGate, TurnCommit
 
 # ---------------------------------------------------------------------------
 # Logging
@@ -76,6 +79,9 @@ logger = logging.getLogger(__name__)
 # max_workers=2: allows one active session + one queued.
 # ---------------------------------------------------------------------------
 _executor = ThreadPoolExecutor(max_workers=2)
+# End-of-turn checks (~0.2 s, CPU) get their own thread so they never wait
+# behind STT/LLM/TTS work, and the WS loop keeps receiving audio meanwhile.
+_turn_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="turn")
 
 # Serialises GPU access — prevents concurrent inference sessions from OOM-ing.
 # STT and LLM both need the GPU; they must not run simultaneously.
@@ -90,6 +96,9 @@ vad_engine_factory: type  # We construct a per-session VADEngine
 stt_service: STTService
 llm_service: LLMService
 tts_service: TTSService
+# Smart Turn end-of-turn model; None = off (VAD silence alone ends turns).
+# Stays None in tests unless a test sets it.
+turn_detector: TurnDetector | None = None
 
 # Latency logging (src/timing.py). No-op defaults so tests and imports never
 # touch NVML or the log file; lifespan swaps in the real ones.
@@ -157,7 +166,7 @@ _active_connections: dict[str, int] = {}
 async def lifespan(app: FastAPI):
     """Application lifespan: initialise and teardown all services."""
     global audio_service, vad_engine_factory, stt_service, llm_service, tts_service
-    global vram_reader, turn_log, _timing_settle_s
+    global vram_reader, turn_log, _timing_settle_s, turn_detector
 
     logger.info("=" * 60)
     logger.info("Initialising Maya Core (STT + LLM + TTS pipeline)...")
@@ -228,6 +237,22 @@ async def lifespan(app: FastAPI):
     except ModelNotLoadedError as exc:
         logger.error("STT pre-load failed (non-fatal): %s", exc)
 
+    # End-of-turn detection (CPU, ~9 MB, 0 VRAM). Missing model or a load
+    # failure turns it off; turns then end on VAD silence alone.
+    turn_detector = create_turn_detector(
+        settings.turn.enabled, settings.turn.model_path, settings.turn.threads
+    )
+    if turn_detector is not None:
+        try:
+            turn_detector.load()
+            logger.info(
+                "Smart Turn on: threshold %.2f, VAD silence %d ms, max pause %d ms.",
+                settings.turn.threshold, settings.vad.silence_ms(True), settings.turn.max_pause_ms,
+            )
+        except Exception as exc:  # noqa: BLE001 — optional feature; never block startup
+            logger.error("Smart Turn failed to load (%s) — end-of-turn detection off.", exc)
+            turn_detector = None
+
     logger.info(
         "STT unload mode: %s (MAYA_STT_UNLOAD_EACH_TURN=%s, device=%s).",
         "unload after every turn" if _stt_unload_each_turn else "keep loaded between turns",
@@ -256,6 +281,8 @@ async def lifespan(app: FastAPI):
     stt_service.unload()
     llm_service.unload()
     tts_service.unload()
+    if turn_detector is not None:
+        turn_detector.unload()
     logger.info("Shutdown complete.")
 
 
@@ -283,6 +310,11 @@ def _timing_header() -> dict:
         "device_sample_rate": audio_service.device_sample_rate,
         "audio_device": audio_service.device_name,
         "audio_device_poll_s": settings.audio.device_poll_s,
+        "vad_threshold": settings.vad.threshold,
+        "vad_silence_ms": settings.vad.silence_ms(turn_detector is not None),
+        "turn_detector": turn_detector is not None,
+        "turn_threshold": settings.turn.threshold,
+        "turn_max_pause_ms": settings.turn.max_pause_ms,
         "nvml": vram_reader.available,
         "vram_mb_at_start": vram_reader.used_mb(),
         **vram_reader.gpu_info(),
@@ -919,6 +951,27 @@ async def websocket_endpoint(websocket: WebSocket):
     # a per-session turn counter. Turn ID = "<session>-<n>".
     session_id = uuid.uuid4().hex[:8]
     session_turns = 0
+    # End-of-turn gate for this session; None = Smart Turn off.
+    gate: EndOfTurnGate | None = None
+
+    def _commit_turn(chunks: list[np.ndarray], end_t: float,
+                     commit: TurnCommit | None = None) -> None:
+        """Create the turn's timer (t0 = the VAD end) and start the turn."""
+        nonlocal session_turns
+        session_turns += 1
+        timer = TurnTimer(session_id, session_turns, vram_reader)
+        # t0 for time-to-first-audio stays the moment VAD reported the end of
+        # speech, so any end-of-turn wait is included in the measured latency.
+        timer.mark_at("speech_end", end_t)
+        if commit is not None:
+            timer.set("eot_decision", commit.decision)
+            timer.set("eot_prob", None if commit.probability is None
+                      else round(commit.probability, 3))
+            timer.set("eot_detect_ms", None if commit.detect_ms is None
+                      else round(commit.detect_ms, 1))
+            timer.set("eot_wait_ms", round(commit.wait_ms))
+            timer.set("eot_resumes", commit.resumes)
+        _start_turn(chunks, timer)
     # Opt-in calibration recording (MAYA_RECORD_INPUT=1); None when off.
     recorder: SessionRecorder | None = None
     if settings.audio.record_input:
@@ -931,10 +984,20 @@ async def websocket_endpoint(websocket: WebSocket):
         # Per-session VAD init is inside try so the finally always decrements
         # _active_connections regardless of how the function exits.
         try:
+            vad_silence_ms = settings.vad.silence_ms(turn_detector is not None)
             vad = vad_engine_factory(
                 threshold=settings.vad.threshold,
-                min_silence_duration_ms=settings.vad.min_silence_ms,
+                min_silence_duration_ms=vad_silence_ms,
             )
+            if turn_detector is not None:
+                # max_pause_ms counts from the last word; the VAD silence is
+                # already part of it when the gate starts holding.
+                gate = EndOfTurnGate(
+                    turn_detector, _turn_executor,
+                    threshold=settings.turn.threshold,
+                    hold_limit_s=(settings.turn.max_pause_ms - vad_silence_ms) / 1000,
+                    chunk_s=_CHUNK_SAMPLES / settings.audio.input_sample_rate,
+                )
         except Exception as exc:
             logger.error("VAD init failed: %s", exc)
             await _send_json(websocket, {"type": "error", "msg": "VAD init failed. Please refresh."})
@@ -1005,6 +1068,17 @@ async def websocket_endpoint(websocket: WebSocket):
             # ----------------------------------------------------------
             speech_status = vad.process_chunk(audio_chunk)
 
+            resumed: list[np.ndarray] = []
+            if gate is not None and gate.held:
+                if speech_status and "start" in speech_status:
+                    # The user kept talking: continue the held utterance.
+                    resumed = gate.resume()
+                else:
+                    gate.add_silence(audio_chunk)
+                    commit = gate.poll()
+                    if commit is not None:
+                        _commit_turn(commit.chunks, commit.end_t, commit)
+
             if speech_status and "start" in speech_status:
                 if inference_lock.locked() or audio_service.is_playing:
                     # User is interrupting Maya — signal the running pipeline to
@@ -1017,18 +1091,21 @@ async def websocket_endpoint(websocket: WebSocket):
                     logger.info("VAD: user interrupted Maya — signalling pipeline stop.")
                 logger.info("VAD: speech start detected.")
                 is_speaking = True
-                speech_buffer = [audio_chunk]
+                speech_buffer = resumed + [audio_chunk]
 
             elif speech_status and "end" in speech_status:
                 # t0 for time-to-first-audio: the moment VAD reports end of speech.
-                session_turns += 1
-                timer = TurnTimer(session_id, session_turns, vram_reader)
-                timer.mark("speech_end")
+                end_t = time.perf_counter()
                 logger.info("VAD: speech end detected. %d chunks buffered.", len(speech_buffer))
                 is_speaking = False
                 captured_buffer = speech_buffer.copy()
                 speech_buffer = []
-                _start_turn(captured_buffer, timer)
+                if gate is not None and len(captured_buffer) >= MIN_SPEECH_BUFFER_CHUNKS:
+                    # Ask Smart Turn whether this is the end of the turn or a
+                    # pause; decided by gate.poll() on the following chunks.
+                    gate.begin(captured_buffer, end_t)
+                else:
+                    _commit_turn(captured_buffer, end_t)
 
             elif is_speaking:
                 speech_buffer.append(audio_chunk)
@@ -1065,6 +1142,8 @@ async def websocket_endpoint(websocket: WebSocket):
             _active_connections[client_ip] = count - 1
         if recorder is not None:
             recorder.close()
+        if gate is not None:
+            gate.cancel()
         # Cancel any pending interrupt task to avoid it running after disconnect
         if pending_turn is not None and pending_turn.task is not None \
                 and not pending_turn.task.done():

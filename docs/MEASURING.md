@@ -65,9 +65,27 @@ Each turn record stores `audio_device` and `device_sample_rate`. Output latency 
 
 ## End of speech, merged messages
 
-`speech_end` is when the VAD has heard `MAYA_VAD_SILENCE_MS` of silence (default 500 ms; it was 100 ms before 2026-12-21). Every turn's latency is measured from that point. Runs with different silence settings are therefore not directly comparable, and the full delay you hear includes this wait.
+`speech_end` is when the VAD has heard `MAYA_VAD_SILENCE_MS` of silence. Every turn's latency is measured from that point. Runs with different silence settings are therefore not directly comparable, and the full delay you hear includes this wait.
 
-If you pause and keep talking before Maya has said anything, the two parts are merged into one turn:
+| Period | VAD silence | What ends the turn |
+|---|---|---|
+| before 2026-12-21 | 100 ms | silence |
+| 2026-12-21 | 500 ms | silence |
+| from 2026-12-21 (Smart Turn on, default) | 300 ms | Smart Turn says the turn is complete, or `MAYA_TURN_MAX_PAUSE_MS` (2000 ms) of total silence |
+
+With Smart Turn on, each turn also has these values, which together explain the gap between `speech_end` and `lock_acquired` (the header line has `turn_detector`, `vad_silence_ms` and the thresholds):
+
+| Value | Meaning |
+|---|---|
+| `eot_decision` | `complete` (model said done), `timeout` (max pause reached) or `error` (model failed; turn ended on silence) |
+| `eot_prob` | model's probability that the turn was complete (≥ `MAYA_TURN_THRESHOLD` = done) |
+| `eot_detect_ms` | model run time |
+| `eot_wait_ms` | how long the turn was held after `speech_end` |
+| `eot_resumes` | times you carried on after a pause within this turn (each is a split avoided) |
+
+Without Smart Turn (`MAYA_TURN_DETECTOR=0`, or model file missing) the values are absent and the VAD silence is 500 ms.
+
+If you pause, Maya ends the turn anyway, and you keep talking before Maya has said anything, the two parts are merged into one turn:
 - The first part's record gets `status: "merged"`, which is left out of latency numbers.
 - The combined turn has `merged_segments: 2` (or more). Its `speech_end` is the end of the last part.
 

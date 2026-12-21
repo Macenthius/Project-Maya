@@ -3,8 +3,8 @@
 Maya uses Silero VAD (pinned to 6.3) to decide when you start and stop talking.
 `MAYA_VAD_THRESHOLD` (default 0.4) controls how sure Silero must be that a 32 ms
 chunk is speech. Too low: background noise starts turns. Too high: quiet words
-are missed. `MAYA_VAD_SILENCE_MS` (default 500) is how long a silence must last
-before your turn ends.
+are missed. `MAYA_VAD_SILENCE_MS` is how long a silence must last before
+Maya considers whether your turn has ended (see "Pause or done?" below).
 
 `maya_core/scripts/vad_harness.py` picks these values from recordings of your
 own sessions, with your microphone, your voice and your room noise.
@@ -74,3 +74,32 @@ the server to apply it.
   recall are noise.
 - A longer silence setting cannot tell a thinking pause from the end of a
   turn; it only waits longer. The silence sweep shows that trade-off.
+
+## Pause or done? (Smart Turn)
+
+Silence alone cannot tell "so I was thinking about the trip, ..." from "what
+do you think?". Since 2026-12-21 Maya asks Smart Turn v3
+(https://github.com/pipecat-ai/smart-turn, BSD-2-Clause), a small audio
+model that listens to how a sentence ends (intonation, rhythm, words):
+
+1. After 300 ms of silence, it scores the last 8 s of your speech (~20-90 ms
+   on CPU, no GPU memory).
+2. A score of at least `MAYA_TURN_THRESHOLD` (0.5) means you are done, and
+   Maya answers.
+3. Otherwise Maya waits. If you start talking again, it is the same message.
+   If the silence reaches `MAYA_TURN_MAX_PAUSE_MS` (2000 ms, counted from
+   your last word), Maya answers anyway.
+
+| Setting | Default | Raise it if | Lower it if |
+|---|---|---|---|
+| `MAYA_TURN_THRESHOLD` | 0.5 | Maya still jumps in during pauses | Maya waits after you have clearly finished |
+| `MAYA_TURN_MAX_PAUSE_MS` | 2000 | your thinking pauses are longer (see the harness's mid-sentence pause p95) | answers feel slow after questions the model misjudges |
+| `MAYA_TURN_DETECTOR` | 1 | — | set 0 to switch it off (silence alone, 500 ms) |
+
+`logs/turns.jsonl` records each decision (`eot_decision`, `eot_prob`,
+`eot_wait_ms`, `eot_resumes`; see docs/MEASURING.md), so you can check after a
+session how often it held on and how long it waited.
+
+The model file `models/smart-turn-v3.2-cpu.onnx` (8.7 MB) is fetched by
+`maya_core/scripts/download_model.py`. If it is missing, Maya logs a warning
+and ends turns on silence alone.
