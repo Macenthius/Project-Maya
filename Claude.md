@@ -594,9 +594,11 @@ counter += 1
 ### 10.1 — Architecture Summary
 
 ```
-Browser mic (16kHz) → WebSocket → FastAPI → VAD (Silero)
-  → STT (faster-whisper) → LLM (Qwen 2.5 7B) → TTS (Kokoro-82M)
-  → Rust AudioEngine (resample + play) → Speaker
+Browser mic (16kHz) → WebSocket → FastAPI → VAD (Silero 6.3, 300 ms silence)
+  → End-of-turn gate (Smart Turn v3.2, CPU; hold ≤ 2 s on "pause")
+  → STT (faster-whisper small, CPU int8) → LLM (Qwen 2.5 7B, GPU)
+  → TTS (Kokoro-82M, CPU) → Rust AudioEngine (resample + paced play,
+    follows the Windows default output device) → Speaker
 ```
 
 ### 10.2 — Hardware Constraints
@@ -606,7 +608,7 @@ GPU: NVIDIA RTX 4050, 6 GB VRAM
 Peak VRAM budget: 4.5 GB (leave 1.5 GB headroom for CUDA overhead)
 CPU: Available for Kokoro TTS (82M params, runs on CPU)
 OS: Windows 11
-Python: 3.10+ (currently 3.14 in system, but .venv may differ)
+Python: 3.10+ (.venv is 3.12; system Python may differ)
 ```
 
 ### 10.3 — Key Files
@@ -620,6 +622,13 @@ Python: 3.10+ (currently 3.14 in system, but .venv may differ)
 | `maya_core/src/services/llm_service.py` | Qwen 2.5 wrapper | YES |
 | `maya_core/src/services/tts_service.py` | Kokoro wrapper | YES |
 | `maya_core/src/services/audio_service.py` | Rust engine Python wrapper | YES |
+| `maya_core/src/services/turn_service.py` | Smart Turn ONNX wrapper (pause vs done) | YES |
+| `maya_core/src/turn_gate.py` | Holds a finished VAD segment until end of turn is decided | YES |
+| `maya_core/src/timing.py` | Per-turn latency/VRAM records → `logs/turns.jsonl` | YES |
+| `maya_core/src/recording.py` | Opt-in mic recording (`MAYA_RECORD_INPUT=1`) | NO |
+| `maya_core/scripts/vad_harness.py` | VAD threshold sweep on recordings; `--write` sets `.env` | NO |
+| `maya_core/scripts/summarize_turns.py` | Summarises `logs/turns.jsonl` | NO |
+| `maya_core/scripts/download_model.py` | Fetches LLM, Kokoro, Smart Turn (Smart Turn SHA-256 checked) | NO |
 | `maya_audio/src/lib.rs` | Rust audio engine (resample + play) | YES |
 | `maya_ui/src/App.tsx` | React frontend | NO (deferred) |
 
@@ -716,5 +725,5 @@ After completing a task, update:
 
 ---
 
-*Last updated: 2026-03-30*
+*Last updated: 2026-12-21*
 *Maintained by: Claude (Antigravity) in collaboration with the project owner.*

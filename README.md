@@ -1,22 +1,116 @@
 # Project Maya
 
-**Project Maya** is a commercial-grade, voice-to-voice conversational AI application designed for local execution on consumer hardware (specifically optimized for NVIDIA RTX 4050 6GB).
+Maya is a local, real-time voice assistant: you talk, it listens, thinks and talks back. All of it runs on one consumer laptop (built and tested on an NVIDIA RTX 4050 with 6 GB of VRAM), with no cloud calls.
 
-## Architecture
+## How it works
 
-Maya uses a hybrid architecture to combine the performance of Rust with the flexibility of Python:
+```mermaid
+flowchart LR
+    Mic["Browser mic<br/>16 kHz"] -->|WebSocket| VAD["Silero VAD 6.3<br/>speech start/end"]
+    VAD --> Turn["Smart Turn v3.2<br/>pause or done?"]
+    Turn -->|done| STT["faster-whisper small<br/>CPU int8"]
+    Turn -->|pause| VAD
+    STT --> LLM["Qwen2.5-7B Q4_K_M<br/>llama.cpp, GPU"]
+    LLM -->|sentence by sentence| TTS["Kokoro-82M ONNX<br/>CPU, 24 kHz"]
+    TTS --> Rust["Rust audio engine<br/>resample + play"]
+    Rust --> Spk["Default output device<br/>(follows headphones/speakers)"]
+```
 
-- **Core Logic (Python)**: Orchestrates the AI models (LLM, TTS, STT/V2V), manages application state, and handles higher-level business logic.
-- **Audio Engine (Rust)**: Handles low-latency audio input/output, voice activity detection (VAD), and DSP tasks.
-- **Frontend (Web/React)**: A modern, responsive user interface communicating with the core via WebSocket.
+- **maya_core** (Python, FastAPI): the WebSocket server and the voice pipeline.
+- **maya_audio** (Rust, pyo3 + cpal + rubato): resamples 24 kHz speech to the device rate and plays it. It follows the Windows default output device, so switching between headphones and speakers needs no restart.
+- **maya_ui** (React 19, Vite 7, Tailwind 4): captures the microphone and shows the conversation.
+
+Only the LLM uses the GPU (about 4.5 GB). Speech recognition, end-of-turn detection and speech synthesis run on the CPU.
+
+### Turn taking
+
+Silero VAD marks speech. After 300 ms of silence, Smart Turn looks at the end of what you said and decides whether you have finished or are only pausing. If you are pausing, Maya waits, and when you go on it becomes the same message. After 2 s of silence Maya answers anyway. If the Smart Turn model is missing, Maya falls back to ending a turn after 500 ms of silence.
+
+The VAD threshold depends on your microphone and room. [docs/VAD_TUNING.md](docs/VAD_TUNING.md) explains how to record a session and tune it with `maya_core/scripts/vad_harness.py`.
 
 ## Prerequisites
 
-- **Python 3.10+**
-- **Rust (latest stable)**
-- **Node.js 18+**
-- **NVIDIA GPU** with CUDA support (6GB VRAM minimum)
+| Tool | Version |
+|---|---|
+| Windows | 10 or 11 |
+| Python | 3.10+ (developed on 3.12) |
+| NVIDIA GPU + driver | 6 GB VRAM or more, CUDA 12.1+ driver |
+| Rust | latest stable (`rustup`) |
+| Node.js | 18+ (LTS) |
+| eSpeak-NG | on `PATH` (Kokoro needs it) |
 
-## Usage
+## Setup
 
-(Instructions will be added as the project evolves)
+```bat
+git clone <this repo>
+cd Maya
+setup.bat
+```
+
+`setup.bat` checks the prerequisites, creates `.venv`, installs the Python packages (with a CUDA build of `llama-cpp-python`), builds the Rust extension with `maturin develop --release`, and downloads the models into `models/` (about 5 GB). Its last step runs `git init` and commits; skip that step in a cloned repo.
+
+To set up by hand instead:
+
+```bat
+python -m venv .venv
+.venv\Scripts\activate
+pip install -r maya_core\requirements.txt
+pip install llama-cpp-python --extra-index-url https://abetlen.github.io/llama-cpp-python/whl/cu121
+cd maya_audio && maturin develop --release && cd ..
+python maya_core\scripts\download_model.py
+cd maya_ui && npm install && cd ..
+```
+
+## Run
+
+```bat
+start_maya.bat
+```
+
+This starts the backend on http://localhost:8000, waits for `/health`, then starts the UI on http://localhost:5173. Open the UI and start a session.
+
+## Configure
+
+Settings come from environment variables, then a `.env` file in the repo root, then the defaults in `maya_core/src/config.py`. The ones you are most likely to change:
+
+| Variable | Default | What it does |
+|---|---|---|
+| `MAYA_VAD_THRESHOLD` | `0.4` | Silero speech threshold; tune it with the harness |
+| `MAYA_TURN_DETECTOR` | `1` | `0` turns Smart Turn off (silence only) |
+| `MAYA_TURN_THRESHOLD` | `0.5` | Lower it if Maya waits too long after questions; raise it if it still cuts in |
+| `MAYA_TURN_MAX_PAUSE_MS` | `2000` | Longest silence before Maya answers anyway |
+| `MAYA_VAD_SILENCE_MS` | 300 / 500 | Silence that ends speech (with / without Smart Turn) |
+| `MAYA_RECORD_INPUT` | `0` | `1` saves your mic input to `logs/recordings/` for tuning |
+| `MAYA_STT_MODEL` / `MAYA_STT_DEVICE` | `small` / `cpu` | Whisper model and device |
+| `MAYA_LLM_CTX` | `2048` | LLM context length |
+| `MAYA_TTS_SPEED` | `0.95` | Speaking rate |
+| `MAYA_TIMING` | `1` | Per-turn latency log in `logs/turns.jsonl` |
+
+`logs/` is git-ignored. The timing log holds IDs, timestamps, lengths and counts, never what you said.
+
+## Test
+
+```bat
+cd maya_core
+..\.venv\Scripts\python.exe -m pytest tests -q
+```
+
+The tests mock torch, Whisper, the LLM and the audio engine, so they need no GPU, microphone or network.
+
+## Docs
+
+- [docs/VAD_TUNING.md](docs/VAD_TUNING.md): recording a session, tuning the VAD threshold, Smart Turn settings.
+- [docs/MEASURING.md](docs/MEASURING.md): collecting and summarising per-turn latency and VRAM.
+- [Claude.md](Claude.md): engineering standards and the decisions log.
+
+## Models
+
+| Model | Role | Source |
+|---|---|---|
+| Silero VAD 6.3 | Voice activity | [snakers4/silero-vad](https://github.com/snakers4/silero-vad) |
+| Smart Turn v3.2 | End of turn | [pipecat-ai/smart-turn](https://github.com/pipecat-ai/smart-turn) |
+| faster-whisper small | Speech to text | [SYSTRAN/faster-whisper](https://github.com/SYSTRAN/faster-whisper) |
+| Qwen2.5-7B-Instruct Q4_K_M | Language model | [bartowski GGUF](https://huggingface.co/bartowski/Qwen2.5-7B-Instruct-GGUF) |
+| Kokoro-82M v1.0 ONNX | Text to speech | [thewh1teagle/kokoro-onnx](https://github.com/thewh1teagle/kokoro-onnx) |
+
+Model weights are not in this repo; `download_model.py` fetches them.
