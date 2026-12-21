@@ -68,6 +68,15 @@ TTS_MODEL_FILENAME = "kokoro-v1.0.onnx"
 TTS_VOICES_FILENAME = "voices-v1.0.bin"
 TURN_MODEL_FILENAME = "smart-turn-v3.2-cpu.onnx"
 
+# Conversation-history budget (see LLMConfig.history_budget_chars).
+LLM_SYSTEM_PROMPT_TOKENS = 600  # Maya's prompt is ~520 tokens; rounded up
+LLM_CONTEXT_MARGIN_TOKENS = 100  # chat-template tokens per message, rounding
+LLM_CHARS_PER_TOKEN = 3  # conservative; English text averages ~4
+# When history exceeds the budget, trim it down to this fraction in one go.
+# Trimming a little every turn would change the prompt's start every turn and
+# make llama.cpp re-read the whole conversation each time.
+LLM_HISTORY_TRIM_TO = 0.6
+
 # Smart Turn end-of-turn detection, on by default.
 _TURN_DETECTOR_ON: bool = os.environ.get("MAYA_TURN_DETECTOR", "1") != "0"
 VAD_SILENCE_MS_WITH_TURN = 300  # silence before asking Smart Turn
@@ -186,26 +195,37 @@ class STTConfig(BaseModel):
 class LLMConfig(BaseModel):
     """Qwen 2.5 7B (Q4_K_M GGUF) configuration via llama-cpp-python.
 
-    VRAM: ~4.83 GB peak (weights ~4.3 GB + KV cache ~0.18 GB + CUDA ~0.35 GB,
-          n_ctx=2048). Leaves ~1.17 GB headroom on the RTX 4050 6 GB.
-    STT is guaranteed unloaded before LLM inference (see main.py VRAM protocol).
+    VRAM: measured 2026-12-21 at n_ctx=2048: 5,371 of 6,141 MB in use with the
+    LLM loaded (desktop baseline ~660 MB), ~770 MB free. KV cache for Qwen2.5-7B
+    is 2 (K,V) × 28 layers × 4 KV heads × 128 dims × 2 bytes = 56 KB/token, so
+    n_ctx=4096 adds ~112 MB over 2048 (~0.22 GB KV) and leaves ~0.6 GB free.
+    8192 would add ~336 MB plus larger compute buffers: too tight on 6 GB.
+    STT runs on the CPU by default (0 VRAM).
     """
 
     # Path to the downloaded .gguf file (override: MAYA_LLM_MODEL_PATH)
     model_path: str = _model_path("MAYA_LLM_MODEL_PATH", LLM_MODEL_FILENAME)
     # GPU layers: 99 = offload everything; capped by available VRAM
     n_gpu_layers: int = int(os.environ.get("MAYA_LLM_GPU_LAYERS", "99"))
-    # Context window: 2048 tokens — reduced from 4096 to keep VRAM safe.
-    # Math: Q4_K_M weights (~4.3 GB) + KV cache at 2048 (~0.18 GB) +
-    #       CUDA overhead (~0.35 GB) = ~4.83 GB — leaves ~1.17 GB headroom
-    #       on the RTX 4050 6 GB, enough for STT coexistence during load.
-    n_ctx: int = int(os.environ.get("MAYA_LLM_CTX", "2048"))
-    # Max tokens per Maya response — keep responses concise
-    max_tokens: int = int(os.environ.get("MAYA_LLM_MAX_TOKENS", "200"))
+    # Context window (tokens): system prompt + conversation history + reply.
+    n_ctx: int = int(os.environ.get("MAYA_LLM_CTX", "4096"))
+    # Longest reply in tokens (~300 words). The prompt keeps casual replies
+    # short; this only stops long answers from being cut off mid-sentence.
+    max_tokens: int = int(os.environ.get("MAYA_LLM_MAX_TOKENS", "400"))
     temperature: float = float(os.environ.get("MAYA_LLM_TEMP", "0.75"))
     top_p: float = 0.9
-    # Number of turns to retain in conversation history (user+assistant pairs)
-    max_history_turns: int = 10
+    # Discourages recycled phrases (llama.cpp; 1.0 = off).
+    repeat_penalty: float = float(os.environ.get("MAYA_LLM_REPEAT_PENALTY", "1.1"))
+
+    @property
+    def history_budget_chars(self) -> int:
+        """Characters of conversation history that safely fit in n_ctx.
+
+        n_ctx minus the reply, the system prompt and a margin, at a
+        conservative LLM_CHARS_PER_TOKEN (English averages ~4 chars/token).
+        """
+        tokens = self.n_ctx - self.max_tokens - LLM_SYSTEM_PROMPT_TOKENS - LLM_CONTEXT_MARGIN_TOKENS
+        return max(0, tokens) * LLM_CHARS_PER_TOKEN
 
 
 class TTSConfig(BaseModel):

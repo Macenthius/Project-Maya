@@ -53,7 +53,13 @@ import uvicorn
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 
-from src.config import MODELS_DIR, missing_model_files, settings, stt_unload_each_turn
+from src.config import (
+    LLM_HISTORY_TRIM_TO,
+    MODELS_DIR,
+    missing_model_files,
+    settings,
+    stt_unload_each_turn,
+)
 from src.exceptions import AudioPipelineError, LLMError, MayaError, ModelNotLoadedError
 from src.model.vad import VADEngine
 from src.services.audio_service import _RUST_AUDIO_AVAILABLE, AudioService
@@ -208,6 +214,7 @@ async def lifespan(app: FastAPI):
         max_tokens=settings.llm.max_tokens,
         temperature=settings.llm.temperature,
         top_p=settings.llm.top_p,
+        repeat_penalty=settings.llm.repeat_penalty,
     )
 
     tts_service = TTSService(
@@ -373,17 +380,33 @@ async def _send_json(ws: WebSocket, payload: dict) -> None:
         pass  # WS already closed; nothing further to do
 
 
-def _trim_history(history: list[dict[str, str]], max_turns: int) -> None:
-    """Trim conversation history to max_turns user+assistant pairs, in-place.
+def _trim_history(history: list[dict[str, str]], budget_chars: int) -> None:
+    """Keep conversation history within the LLM context budget, in place.
+
+    Nothing changes while the history fits. Once it is over budget, the oldest
+    messages are dropped until it is under LLM_HISTORY_TRIM_TO of the budget,
+    so the prompt's start (llama.cpp's reusable cached prefix) changes only
+    once in a while instead of every turn. The newest message is always kept,
+    and the history never starts with an assistant reply.
 
     Args:
         history: Mutable list of {"role": ..., "content": ...} dicts.
-        max_turns: Maximum number of user/assistant turn pairs to retain.
+        budget_chars: Most characters of history that fit (see
+            LLMConfig.history_budget_chars).
     """
-    max_messages = max_turns * 2
-    if len(history) > max_messages:
-        del history[:-max_messages]
-        logger.debug("Session history trimmed to %d messages.", max_messages)
+    total = sum(len(m["content"]) for m in history)
+    if total <= budget_chars or len(history) <= 1:
+        return
+    target = int(budget_chars * LLM_HISTORY_TRIM_TO)
+    drop = 0
+    while drop < len(history) - 1 and total > target:
+        total -= len(history[drop]["content"])
+        drop += 1
+    while drop < len(history) - 1 and history[drop]["role"] != "user":
+        drop += 1
+    del history[:drop]
+    logger.info("Session history trimmed: dropped %d oldest message(s), %d kept.",
+                drop, len(history))
 
 
 def _sanitize_user_text(text: str) -> str:
@@ -673,7 +696,7 @@ async def _run_turn(
         # so it can be removed if this turn is merged into the next one.
         user_entry = {"role": "user", "content": user_text}
         session_history.append(user_entry)
-        _trim_history(session_history, settings.llm.max_history_turns)
+        _trim_history(session_history, settings.llm.history_budget_chars)
         if ctx is not None:
             ctx.user_entry = user_entry
 
@@ -835,7 +858,7 @@ async def _run_turn(
             full_text = " ".join(maya_full_response)
             # Add assistant turn to session history (may be partial if interrupted)
             session_history.append({"role": "assistant", "content": full_text})
-            _trim_history(session_history, settings.llm.max_history_turns)
+            _trim_history(session_history, settings.llm.history_budget_chars)
             await _send_json(ws, {"type": "transcript", "role": "maya", "text": full_text})
             logger.info("Maya responded (%d sentence(s)): '%s'", sentences_played, full_text[:80])
         elif not timer.value("interrupted"):

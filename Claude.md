@@ -661,6 +661,8 @@ Python: 3.10+ (.venv is 3.12; system Python may differ)
 | 2026-12-21 | Silero VAD pinned to pip silero-vad==6.3 (was unpinned torch.hub master, 6.2.1); .env is now actually loaded | 6.3: fewer false positives, better short-pause handling; hub master could change under us. Real env vars win over .env |
 | 2026-12-21 | VAD threshold is tuned per user with scripts/vad_harness.py on opt-in recordings (MAYA_RECORD_INPUT=1) | Threshold depends on mic + room; harness replays real Silero on recorded audio vs Whisper word times (trimmed to above-noise-floor frames) and writes MAYA_VAD_THRESHOLD to .env |
 | 2026-12-21 | Smart Turn v3.2 (CPU ONNX) decides end of turn after 300 ms VAD silence; hold up to MAYA_TURN_MAX_PAUSE_MS=2000 total | Silence cannot tell a thinking pause from a finished turn. ~20-90 ms CPU, 0 VRAM. Features via faster-whisper FeatureExtractor (matches HF to 1e-6) — no transformers dependency. Fails open to silence-only |
+| 2026-12-21 | System prompt carries today's date + part of day; persona rewritten for flowing conversation; style reminder sent after the latest user message | Model said it was 2023. Date/part of day only, so the prompt (llama.cpp cached prefix) changes a few times a day, not every minute. Qwen 7B ignored list/opener rules in the long prompt; a short reminder at the end fixed it (12-input check) |
+| 2026-12-21 | n_ctx 2048→4096, max_tokens 200→400, history trimmed by character budget in batches (was last 10 exchanges), repeat_penalty 1.1 | 10 exchanges felt cut short. KV 56 KB/token: +112 MB; measured peak 5.2–5.7 GB of 6.1 GB. Batch trimming keeps the cached prefix valid between trims |
 
 ---
 

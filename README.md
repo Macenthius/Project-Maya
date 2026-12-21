@@ -82,7 +82,8 @@ Settings come from environment variables, then a `.env` file in the repo root, t
 | `MAYA_VAD_SILENCE_MS` | 300 / 500 | Silence that ends speech (with / without Smart Turn) |
 | `MAYA_RECORD_INPUT` | `0` | `1` saves your mic input to `logs/recordings/` for tuning |
 | `MAYA_STT_MODEL` / `MAYA_STT_DEVICE` | `small` / `cpu` | Whisper model and device |
-| `MAYA_LLM_CTX` | `2048` | LLM context length |
+| `MAYA_LLM_CTX` | `4096` | LLM context: how much of the conversation Maya remembers |
+| `MAYA_LLM_MAX_TOKENS` | `400` | Longest reply (casual replies stay short; this only stops long answers being cut off) |
 | `MAYA_TTS_SPEED` | `0.95` | Speaking rate |
 | `MAYA_TIMING` | `1` | Per-turn latency log in `logs/turns.jsonl` |
 

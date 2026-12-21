@@ -168,3 +168,59 @@ class TestLLMServiceStats:
 
     def test_stats_is_optional(self, llm):
         assert len(list(llm.generate_stream("Hello there.", []))) >= 1
+
+
+class TestSystemPrompt:
+    def test_prompt_states_the_given_date_and_part_of_day(self):
+        from datetime import datetime
+
+        from src.services.llm_service import build_system_prompt
+
+        prompt = build_system_prompt(datetime(2026, 12, 21, 20, 55))
+        assert "Monday, 21 December 2026" in prompt
+        assert "evening" in prompt
+        assert "{today}" not in prompt
+
+    def test_prompt_is_stable_within_a_part_of_day(self):
+        """Same prompt all evening, so llama.cpp can reuse its cached prefix."""
+        from datetime import datetime
+
+        from src.services.llm_service import build_system_prompt
+
+        assert build_system_prompt(datetime(2026, 12, 21, 18, 1)) == \
+            build_system_prompt(datetime(2026, 12, 21, 21, 59))
+        assert build_system_prompt(datetime(2026, 12, 21, 11, 0)) != \
+            build_system_prompt(datetime(2026, 12, 21, 13, 0))
+
+    def test_generate_stream_sends_dated_system_prompt(self, llm):
+        list(llm.generate_stream("What year is it?", [{"role": "user", "content": "What year is it?"}]))
+        messages = _mock_llm.create_chat_completion.call_args.kwargs["messages"]
+        assert messages[0]["role"] == "system"
+        assert "Today is" in messages[0]["content"]
+        assert "{today}" not in messages[0]["content"]
+
+    def test_generate_stream_applies_repeat_penalty(self, tmp_path):
+        gguf = tmp_path / "q.gguf"
+        gguf.write_bytes(b"GGUF")
+        svc = LLMService(model_path=str(gguf), n_gpu_layers=0, repeat_penalty=1.15)
+        list(svc.generate_stream("Hi", [{"role": "user", "content": "Hi"}]))
+        assert _mock_llm.create_chat_completion.call_args.kwargs["repeat_penalty"] == 1.15
+
+    def test_style_reminder_follows_the_latest_user_message(self, llm):
+        from src.services.llm_service import STYLE_REMINDER
+
+        history = [{"role": "user", "content": "Tell me a story."}]
+        list(llm.generate_stream("Tell me a story.", history))
+        messages = _mock_llm.create_chat_completion.call_args.kwargs["messages"]
+        assert messages[-2] == history[-1]
+        assert messages[-1] == {"role": "system", "content": STYLE_REMINDER}
+
+
+class TestCleanForTTS:
+    def test_strips_list_markers_but_keeps_numbers(self):
+        from src.services.llm_service import _clean_for_tts
+
+        assert _clean_for_tts("Here are a few ideas: 1.") == "Here are a few ideas."
+        assert _clean_for_tts("2. Pasta with tomato sauce is easy.") == "Pasta with tomato sauce is easy."
+        assert _clean_for_tts("I turned 25.") == "I turned 25."
+        assert _clean_for_tts("It is 2026. Then what?") == "It is 2026. Then what?"
