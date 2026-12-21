@@ -85,6 +85,13 @@ class VADConfig(BaseModel):
 
     threshold: float = float(os.environ.get("MAYA_VAD_THRESHOLD", "0.4"))
     min_speech_duration_ms: int = int(os.environ.get("MAYA_VAD_MIN_MS", "300"))
+    # Silence that ends an utterance. Silero's default (100 ms) cut users off
+    # at every breath. Longer = fewer split messages but later replies: every
+    # turn waits this long after the user stops before the pipeline starts.
+    min_silence_ms: int = int(os.environ.get("MAYA_VAD_SILENCE_MS", "500"))
+    # Longest single utterance before a forced flush (memory guard). 60 s of
+    # 16 kHz float32 = 3.84 MB. faster-whisper handles this length in one call.
+    max_utterance_s: float = float(os.environ.get("MAYA_VAD_MAX_UTTERANCE_S", "60"))
 
 
 class STTConfig(BaseModel):

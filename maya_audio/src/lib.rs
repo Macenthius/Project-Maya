@@ -524,6 +524,14 @@ impl AudioEngine {
         Ok(true)
     }
 
+    /// Free space in the ring buffer, in device-rate samples (0 if not started).
+    ///
+    /// Python waits for room before writing: pushing more than fits makes
+    /// push_slice() drop the excess, which is heard as skipped words.
+    fn free_frames(&self) -> usize {
+        self.output_producer.as_ref().map_or(0, |p| p.free_len())
+    }
+
     /// Name of the output device the stream is playing on ("" if not started).
     fn output_device_name(&self) -> String {
         self.device_name.clone()

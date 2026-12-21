@@ -42,6 +42,7 @@ import platform
 import sys
 import threading
 import uuid
+from dataclasses import dataclass
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -106,12 +107,18 @@ _turns_started: int = 0
 
 # ---------------------------------------------------------------------------
 # Constants
-# Anti-OOM guard: 500 chunks × 512 samples @ 16kHz = 16 seconds max recording
+# Anti-OOM guard: max_utterance_s (default 60 s) / 32 ms per chunk = 1875 chunks
+# = 3.84 MB of float32 audio. Was 16 s, which cut long messages in two.
 # Min duration guard: discard utterances shorter than ~300 ms to filter out
 # coughs, clicks, and speaker echo bleed-through that VAD occasionally misfires on.
 # Math: 300 ms / (512 samples / 16000 Hz) = 300 ms / 32 ms = ~10 chunks
 # ---------------------------------------------------------------------------
-MAX_SPEECH_BUFFER_CHUNKS: int = 500  # ~16s @ 512 samples/chunk @ 16kHz
+_CHUNK_SAMPLES: int = 512  # browser AudioWorklet frame: 512 samples @ 16 kHz = 32 ms
+MAX_SPEECH_BUFFER_CHUNKS: int = int(
+    settings.vad.max_utterance_s * settings.audio.input_sample_rate / _CHUNK_SAMPLES
+)
+# Merged utterances (see _TurnContext) are capped at the same length.
+MAX_MERGED_SPEECH_CHUNKS: int = MAX_SPEECH_BUFFER_CHUNKS
 MIN_SPEECH_BUFFER_CHUNKS: int = 3    # ~96ms — below this, discard as noise (clicks/pops)
 
 # ---------------------------------------------------------------------------
@@ -424,6 +431,48 @@ def _finish_turn_timing(timer: TurnTimer) -> None:
         audio_service.run_on_audio_thread(_write)
 
 
+@dataclass
+class _TurnContext:
+    """Links one turn to the WebSocket loop so it can be merged into the next.
+
+    If the user starts talking again before Maya has said anything, the two
+    utterances are one message split by a pause: the loop sets `superseded`,
+    and the next turn transcribes both segments' audio together. The earlier
+    turn then removes its user entry from the history (and sends nothing).
+    Only touched on the event-loop thread.
+    """
+
+    timer: TurnTimer
+    audio: list[np.ndarray]
+    task: asyncio.Task | None = None
+    user_entry: dict[str, str] | None = None
+    superseded: bool = False
+
+
+def _remove_history_entry(history: list[dict[str, str]], entry: dict[str, str] | None) -> None:
+    """Remove exactly this entry object (by identity) if it is still in history."""
+    if entry is None:
+        return
+    for i, item in enumerate(history):
+        if item is entry:
+            del history[i]
+            return
+
+
+def _can_merge(prev: _TurnContext | None, new_chunks: int) -> bool:
+    """True if `prev` should be merged into the utterance that just ended.
+
+    Merge only while Maya has not started speaking for `prev` (no audio
+    queued) and `prev` is still running or was interrupted/cancelled by the
+    new speech. Once she has spoken, new speech is a real reply/barge-in.
+    """
+    if prev is None or prev.timer.has("first_enqueued"):
+        return False
+    if prev.timer.value("status") not in (None, "interrupted", "cancelled"):
+        return False
+    return len(prev.audio) + new_chunks <= MAX_MERGED_SPEECH_CHUNKS
+
+
 async def _handle_speech_end(
     ws: WebSocket,
     speech_buffer: list[np.ndarray],
@@ -431,6 +480,7 @@ async def _handle_speech_end(
     interrupt_event: threading.Event,
     voice: str,
     timer: TurnTimer | None = None,
+    ctx: _TurnContext | None = None,
 ) -> None:
     """Run one turn and always write its timing record, whatever the outcome.
 
@@ -441,10 +491,11 @@ async def _handle_speech_end(
         interrupt_event: Set by the VAD loop when the user speaks during playback.
         voice: Kokoro voice preset for TTS synthesis.
         timer: Per-turn timing marks, started at VAD speech end.
+        ctx: Merge bookkeeping shared with the WebSocket loop (optional).
     """
     timer = timer or TurnTimer("nosession", 0)
     try:
-        await _run_turn(ws, speech_buffer, session_history, interrupt_event, voice, timer)
+        await _run_turn(ws, speech_buffer, session_history, interrupt_event, voice, timer, ctx)
     except asyncio.CancelledError:
         timer.set("status", "cancelled")
         raise
@@ -465,6 +516,7 @@ async def _run_turn(
     interrupt_event: threading.Event,
     voice: str,
     timer: TurnTimer,
+    ctx: _TurnContext | None = None,
 ) -> None:
     """Full STT → LLM → TTS pipeline for a completed speech segment.
 
@@ -494,6 +546,8 @@ async def _run_turn(
         interrupt_event: Set by the VAD loop when the user speaks during playback.
         voice: Kokoro voice preset for TTS synthesis (captured at speech-end time).
         timer: Per-turn timing record. Marks and counts only — never text.
+        ctx: Merge bookkeeping (see _TurnContext). If the user keeps talking
+            before Maya speaks, this turn is folded into the next one.
     """
     global _turns_started
 
@@ -577,11 +631,20 @@ async def _run_turn(
         # Prompt-injection guard: length cap + suspicious pattern logging
         user_text = _sanitize_user_text(user_text)
 
-        # Add user turn to session history before calling LLM
-        session_history.append({"role": "user", "content": user_text})
+        # Add user turn to session history before calling LLM. Kept by identity
+        # so it can be removed if this turn is merged into the next one.
+        user_entry = {"role": "user", "content": user_text}
+        session_history.append(user_entry)
         _trim_history(session_history, settings.llm.max_history_turns)
+        if ctx is not None:
+            ctx.user_entry = user_entry
 
-        await _send_json(ws, {"type": "transcript", "role": "user", "text": user_text})
+        # merge=True: this text includes the previous (silent) segment, so the
+        # UI replaces that message instead of adding a second one.
+        merged = (timer.value("merged_segments") or 1) > 1
+        await _send_json(
+            ws, {"type": "transcript", "role": "user", "text": user_text, "merge": merged}
+        )
         logger.info("User said: '%s'", user_text[:80])
 
         # ------------------------------------------------------------------
@@ -670,6 +733,15 @@ async def _run_turn(
                             round(audio_chunk.size / tts_service.sample_rate, 3),
                         )
 
+                    # Re-check after TTS: the user may have started talking
+                    # while this sentence was being synthesised. Queuing it
+                    # now would play it over them (and defeat merging).
+                    if interrupt_event.is_set():
+                        logger.info("TTS stream interrupted by user speech — dropping synthesised sentence.")
+                        timer.set("interrupted", True)
+                        maya_full_response.pop()
+                        break
+
                     if audio_chunk.size > 0:
                         # Only the first chunk is timed: that is what sets
                         # time-to-first-audio. The callback runs on the audio thread.
@@ -715,14 +787,20 @@ async def _run_turn(
             timer.set("status", "ok" if sentences_played > 0 else "no_output")
         timer.set("response_chars", sum(len(s) for s in maya_full_response))  # length only
 
-        if maya_full_response:
+        if ctx is not None and ctx.superseded and not timer.has("first_enqueued"):
+            # The user kept talking before Maya said anything: the next turn
+            # transcribes this audio together with the rest. Leave no trace.
+            _remove_history_entry(session_history, ctx.user_entry)
+            timer.set("status", "merged")
+            logger.info("Turn merged into the next utterance (user kept talking).")
+        elif maya_full_response:
             full_text = " ".join(maya_full_response)
             # Add assistant turn to session history (may be partial if interrupted)
             session_history.append({"role": "assistant", "content": full_text})
             _trim_history(session_history, settings.llm.max_history_turns)
             await _send_json(ws, {"type": "transcript", "role": "maya", "text": full_text})
             logger.info("Maya responded (%d sentence(s)): '%s'", sentences_played, full_text[:80])
-        else:
+        elif not timer.value("interrupted"):
             logger.warning("LLM+TTS produced no audio output.")
             await _send_json(ws, {"type": "error", "msg": "I couldn't form a response. Please try again."})
 
@@ -774,11 +852,62 @@ async def websocket_endpoint(websocket: WebSocket):
     # Interrupt support:
     #   interrupt_event — threading.Event signalled when the user speaks during playback.
     #                     _stream_and_play checks this flag between sentences.
-    #   pending_interrupt_task — the most recently created _handle_speech_end task
-    #                            that's waiting on inference_lock. Cancelled if a newer
-    #                            speech end arrives (last utterance wins).
+    #   pending_turn — the most recently created turn that was queued behind a
+    #                  running pipeline. Superseded if a newer speech end arrives
+    #                  (last utterance wins; its audio is merged in if Maya
+    #                  never spoke for it).
     interrupt_event = threading.Event()
-    pending_interrupt_task: asyncio.Task | None = None
+    pending_turn: _TurnContext | None = None
+    # Most recent turn; merged into the next utterance if Maya has not
+    # spoken for it yet (the user only paused). See _TurnContext.
+    last_turn: _TurnContext | None = None
+
+    def _start_turn(chunks: list[np.ndarray], timer: TurnTimer) -> None:
+        """Start a turn for `chunks`, merging the previous silent turn into it."""
+        nonlocal pending_turn, last_turn
+        segments = 1
+        prev = last_turn
+        if _can_merge(prev, len(chunks)):
+            chunks = prev.audio + chunks
+            segments = (prev.timer.value("merged_segments") or 1) + 1
+            prev.superseded = True
+            prev.timer.set("merged_into_next", True)
+            if prev.task is not None and prev.task.done():
+                # Already finished (interrupted before speaking): undo its entry.
+                _remove_history_entry(session_history, prev.user_entry)
+            else:
+                # Still running: make sure it stops before speaking; it removes
+                # its own history entry when it sees `superseded`.
+                interrupt_event.set()
+            logger.info("VAD: merging with the previous utterance (%d segments).", segments)
+        timer.set("merged_segments", segments)
+        timer.set("utterance_chunks", len(chunks))
+
+        # Supersede a stale queued turn. If it is still waiting for the lock,
+        # cancel it (it has nothing to undo; if merged, its audio is in
+        # `chunks`). If it already holds the lock, cancelling would release the
+        # lock while its worker thread keeps running, so stop it cooperatively.
+        if pending_turn is not None and pending_turn.task is not None \
+                and not pending_turn.task.done():
+            if pending_turn.timer.has("lock_acquired"):
+                interrupt_event.set()
+            else:
+                pending_turn.task.cancel()
+                logger.debug("VAD: cancelled stale pending task.")
+        pending_turn = None
+
+        ctx = _TurnContext(timer=timer, audio=chunks)
+        ctx.task = asyncio.create_task(
+            _handle_speech_end(
+                websocket, chunks, session_history, interrupt_event,
+                settings.tts.voice, timer, ctx,
+            )
+        )
+        # Turns created while the lock is held may need superseding if the user
+        # speaks again before they get to run.
+        if inference_lock.locked():
+            pending_turn = ctx
+        last_turn = ctx
 
     # Timing IDs: a random short session ID (not derived from the client) and
     # a per-session turn counter. Turn ID = "<session>-<n>".
@@ -789,7 +918,10 @@ async def websocket_endpoint(websocket: WebSocket):
         # Per-session VAD init is inside try so the finally always decrements
         # _active_connections regardless of how the function exits.
         try:
-            vad = vad_engine_factory(threshold=settings.vad.threshold)
+            vad = vad_engine_factory(
+                threshold=settings.vad.threshold,
+                min_silence_duration_ms=settings.vad.min_silence_ms,
+            )
         except Exception as exc:
             logger.error("VAD init failed: %s", exc)
             await _send_json(websocket, {"type": "error", "msg": "VAD init failed. Please refresh."})
@@ -859,11 +991,14 @@ async def websocket_endpoint(websocket: WebSocket):
             speech_status = vad.process_chunk(audio_chunk)
 
             if speech_status and "start" in speech_status:
-                if inference_lock.locked():
+                if inference_lock.locked() or audio_service.is_playing:
                     # User is interrupting Maya — signal the running pipeline to
-                    # exit _stream_and_play early. We still buffer the new speech
-                    # so it can be processed once the lock is released.
+                    # exit _stream_and_play early, and stop queued playback: a
+                    # long reply can be queued well past the end of generation.
+                    # We still buffer the new speech so it can be processed
+                    # once the lock is released.
                     interrupt_event.set()
+                    audio_service.clear_buffer()
                     logger.info("VAD: user interrupted Maya — signalling pipeline stop.")
                 logger.info("VAD: speech start detected.")
                 is_speaking = True
@@ -878,25 +1013,7 @@ async def websocket_endpoint(websocket: WebSocket):
                 is_speaking = False
                 captured_buffer = speech_buffer.copy()
                 speech_buffer = []
-                timer.set("utterance_chunks", len(captured_buffer))
-
-                # Cancel any stale interrupt task still waiting on the lock.
-                # Last speech end always wins — discard earlier intermediate utterances.
-                if pending_interrupt_task is not None and not pending_interrupt_task.done():
-                    pending_interrupt_task.cancel()
-                    logger.debug("VAD: cancelled stale pending interrupt task.")
-                    pending_interrupt_task = None
-
-                task = asyncio.create_task(
-                    _handle_speech_end(
-                        websocket, captured_buffer, session_history, interrupt_event,
-                        settings.tts.voice, timer,
-                    )
-                )
-                # Track tasks created while lock is held — they may need cancellation
-                # if the user speaks again before this one gets to run.
-                if inference_lock.locked():
-                    pending_interrupt_task = task
+                _start_turn(captured_buffer, timer)
 
             elif is_speaking:
                 speech_buffer.append(audio_chunk)
@@ -905,30 +1022,19 @@ async def websocket_endpoint(websocket: WebSocket):
                 if len(speech_buffer) > MAX_SPEECH_BUFFER_CHUNKS:
                     logger.warning(
                         "VAD safety: speech buffer exceeded %ds. Force-flushing.",
-                        MAX_SPEECH_BUFFER_CHUNKS * 512 // 16000,
+                        MAX_SPEECH_BUFFER_CHUNKS * _CHUNK_SAMPLES // settings.audio.input_sample_rate,
                     )
                     # Force-flushed turn: t0 is the flush, not a real end of speech.
                     session_turns += 1
                     timer = TurnTimer(session_id, session_turns, vram_reader)
                     timer.mark("speech_end")
                     timer.set("forced_flush", True)
-                    is_speaking = False
                     captured_buffer = speech_buffer.copy()
                     speech_buffer = []
-                    timer.set("utterance_chunks", len(captured_buffer))
-
-                    if pending_interrupt_task is not None and not pending_interrupt_task.done():
-                        pending_interrupt_task.cancel()
-                        pending_interrupt_task = None
-
-                    task = asyncio.create_task(
-                        _handle_speech_end(
-                            websocket, captured_buffer, session_history, interrupt_event,
-                            settings.tts.voice, timer,
-                        )
-                    )
-                    if inference_lock.locked():
-                        pending_interrupt_task = task
+                    # Keep is_speaking True: the VAD is still inside the same
+                    # utterance and will not report a new "start". Before, the
+                    # rest of the sentence was silently dropped here.
+                    _start_turn(captured_buffer, timer)
 
     except WebSocketDisconnect:
         logger.info("WebSocket disconnected: %s", websocket.client)
@@ -943,8 +1049,9 @@ async def websocket_endpoint(websocket: WebSocket):
         else:
             _active_connections[client_ip] = count - 1
         # Cancel any pending interrupt task to avoid it running after disconnect
-        if pending_interrupt_task is not None and not pending_interrupt_task.done():
-            pending_interrupt_task.cancel()
+        if pending_turn is not None and pending_turn.task is not None \
+                and not pending_turn.task.done():
+            pending_turn.task.cancel()
         try:
             await websocket.close()
         except Exception:

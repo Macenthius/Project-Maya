@@ -12,7 +12,10 @@ import './index.css'
  *   SEND binary:  ArrayBuffer     — 512-sample Float32 PCM chunk from mic
  *   RECEIVE: { type: "viz",        vol: number }
  *            { type: "status",     msg: string }
- *            { type: "transcript", role: "user"|"maya", text: string }
+ *            { type: "transcript", role: "user"|"maya", text: string, merge?: boolean }
+ *              merge=true (user only): the text includes the previous user
+ *              message, which Maya never answered (the user only paused) —
+ *              replace that message instead of adding a new one.
  *            { type: "error",      msg: string }
  */
 
@@ -249,14 +252,17 @@ function App() {
           } else if (data.type === 'status') {
             setStatus(data.msg)
           } else if (data.type === 'transcript') {
-            setMessages(prev => [
-              ...prev,
-              {
-                id: ++messageIdRef.current,
-                role: data.role as 'user' | 'maya',
-                text: data.text as string,
-              },
-            ])
+            const role = data.role as 'user' | 'maya'
+            const text = data.text as string
+            setMessages(prev => {
+              // Merged utterance: replace the last user message if Maya has not
+              // answered it (it is still the last message in the list).
+              const last = prev[prev.length - 1]
+              if (role === 'user' && data.merge === true && last?.role === 'user') {
+                return [...prev.slice(0, -1), { ...last, text }]
+              }
+              return [...prev, { id: ++messageIdRef.current, role, text }]
+            })
           } else if (data.type === 'error') {
             console.error('[Maya] Server error:', data.msg)
           }

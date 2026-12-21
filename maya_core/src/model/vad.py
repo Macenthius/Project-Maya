@@ -25,7 +25,14 @@ class VADEngine:
     must be used per WebSocket session.
     """
 
-    def __init__(self, threshold: float = 0.5) -> None:
+    def __init__(self, threshold: float = 0.5, min_silence_duration_ms: int = 100) -> None:
+        """Load Silero VAD and create a streaming iterator.
+
+        Args:
+            threshold: Speech probability threshold in [0, 1].
+            min_silence_duration_ms: Silence that ends an utterance (Silero
+                VADIterator parameter; its default is 100 ms).
+        """
         # Lazy import: torch is only resolved when a real VADEngine is
         # instantiated, not when the module is imported. Tests can therefore
         # patch `src.model.vad.torch` before calling VADEngine().
@@ -47,8 +54,16 @@ class VADEngine:
         ) = utils
 
         self.model.eval()
-        self.vad_iterator = self.VADIterator(self.model, threshold=threshold)
-        logger.info("VAD Engine loaded (threshold=%.2f)", threshold)
+        self.vad_iterator = self.VADIterator(
+            self.model,
+            threshold=threshold,
+            min_silence_duration_ms=min_silence_duration_ms,
+        )
+        logger.info(
+            "VAD Engine loaded (threshold=%.2f, end-of-speech silence=%d ms)",
+            threshold,
+            min_silence_duration_ms,
+        )
 
     def process_chunk(self, audio_chunk: np.ndarray) -> dict | None:
         """

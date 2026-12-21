@@ -177,8 +177,9 @@ def test_app(mock_audio_service, mock_stt_service, mock_llm_service, mock_tts_se
         main_module.stt_service = mock_stt_service
         main_module.llm_service = mock_llm_service
         main_module.tts_service = mock_tts_service
-        # VAD factory: called once per WS session with threshold= kwarg
-        main_module.vad_engine_factory = lambda threshold=0.5: mock_vad
+        # VAD factory: called once per WS session with threshold= and
+        # min_silence_duration_ms= kwargs
+        main_module.vad_engine_factory = lambda **_kwargs: mock_vad
         yield
         # Teardown (nothing to actually stop in mock services)
 

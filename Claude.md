@@ -647,6 +647,8 @@ Python: 3.10+ (currently 3.14 in system, but .venv may differ)
 | 2026-04-05 | Session recap: computed before messages cleared in toggleSession | exchangeCount + durationMs captured from live state before setMessages([]) fires; shown as card above transcript area |
 | 2026-12-19 | STT unloaded per turn only when it may be on the GPU (MAYA_STT_UNLOAD_EACH_TURN=auto/always/never) | Unloading a CPU STT frees no VRAM and forces a reload every turn; always/never kept for A/B latency tests |
 | 2026-12-21 | Audio output follows the Windows default device by polling (MAYA_AUDIO_DEVICE_POLL_S=1.0) | cpal has no device-change event; a ~2 ms check per second on the audio thread reopens the stream on the new default and drops audio buffered at the old device's rate |
+| 2026-12-21 | Paced writes into the 10 s ring buffer (wait for free_frames, ~1 s pieces) | Long replies overflowed it and push_slice dropped 60 s of speech in one session (skipped words); barge-in now also clears queued playback |
+| 2026-12-21 | VAD end-of-speech silence 500 ms (MAYA_VAD_SILENCE_MS); merge a turn into the next if Maya has not spoken | Silero default 100 ms split messages at every breath; cancelled halves were lost. +400 ms per turn latency |
 
 ---
 

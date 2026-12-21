@@ -63,6 +63,14 @@ The server follows the Windows default output device. It checks about once a sec
 
 Each turn record stores `audio_device` and `device_sample_rate`. Output latency differs a lot between devices, and Bluetooth adds the most, so compare turns from the same device only. Turns with `device_switched: true` had their audio cut by a switch. Leave them out of latency numbers.
 
+## End of speech, merged messages
+
+`speech_end` is when the VAD has heard `MAYA_VAD_SILENCE_MS` of silence (default 500 ms; it was 100 ms before 2026-12-21). Every turn's latency is measured from that point. Runs with different silence settings are therefore not directly comparable, and the full delay you hear includes this wait.
+
+If you pause and keep talking before Maya has said anything, the two parts are merged into one turn:
+- The first part's record gets `status: "merged"`, which is left out of latency numbers.
+- The combined turn has `merged_segments: 2` (or more). Its `speech_end` is the end of the last part.
+
 ## How to record 30 warm turns
 
 1. Start from a clean log, so the summary only shows this run: move or delete `logs\turns.jsonl`.

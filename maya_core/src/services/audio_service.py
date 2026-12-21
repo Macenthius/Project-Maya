@@ -16,6 +16,14 @@ Protocol (what Python calls on the Rust engine):
   engine.refresh_output_device()            — follow the default device (optional)
   engine.stop()                              — close stream
 
+Paced writes (no dropped audio):
+  The Rust ring buffer holds 10 s. Kokoro synthesises much faster than real
+  time, so a long reply used to overflow it and push_slice() dropped the
+  excess (heard as skipped words). The audio thread now waits for free space
+  (engine.free_frames()) and writes long chunks in ~1 s pieces. Writes wait in
+  the Python queue instead. clear_buffer() also cancels writes that are queued
+  or waiting, so barge-in still stops Maya at once.
+
 Device following:
   Windows has no device-change callback in cpal, so the audio thread asks the
   engine every device_poll_s seconds whether the default output device changed
@@ -38,6 +46,8 @@ import queue
 import threading
 import time
 from typing import Any, Callable, Protocol
+
+import math
 
 import numpy as np
 
@@ -80,6 +90,22 @@ _KOKORO_SAMPLE_RATE: int = 24_000
 # Sentinel to signal the audio thread to stop
 _STOP_SENTINEL = object()
 
+# Paced writes: piece size in input samples. 24 × 1024 = 24,576 samples
+# ≈ 1.02 s at 24 kHz. A multiple of the Rust resampler's 1024-sample input
+# block (lib.rs ensure_resampler), so splitting adds no zero-padding between
+# pieces; only the final piece of a chunk is padded, exactly as before.
+# One piece resamples to ~49k samples at 48 kHz, far below the 10 s (480k)
+# ring buffer, so a waiting piece always fits once the speaker catches up.
+_WRITE_PIECE_SAMPLES = 24 * 1024
+# Extra room required beyond the piece's resampled length: one resampler
+# output block at a 2× ratio (1024 in → 2048 out), so the write always fits.
+_WRITE_MARGIN_FRAMES = 2048
+# How often the audio thread re-checks free space while waiting.
+_SPACE_POLL_S = 0.01
+# If free space does not change for this long the device is not consuming
+# (stream died, device gone): stop waiting and write anyway (may drop).
+_STALL_TIMEOUT_S = 3.0
+
 
 class AudioService:
     """Output-only audio service. Wraps the Rust AudioEngine or its mock.
@@ -110,6 +136,18 @@ class AudioService:
         self.device_switches: int = 0
         # Avoids logging the same reopen failure every poll.
         self._device_error_logged = False
+        self._next_poll = 0.0  # audio thread only
+
+        # Set by clear_buffer() (any thread) so the audio thread drops writes
+        # that were queued before the clear, including one waiting for space.
+        # Cleared by the audio thread when it processes the "clear" command.
+        self._clear_requested = threading.Event()
+        # Set by stop() so a write waiting for space gives up promptly.
+        self._stop_requested = threading.Event()
+        # Rough end time (monotonic) of all audio handed to write_audio_chunk;
+        # tells the VAD loop whether Maya is still talking. Guarded by lock.
+        self._playback_lock = threading.Lock()
+        self._audio_until = 0.0
 
         # The audio thread is created here but the engine is instantiated inside
         # the thread itself so the thread ID is the engine's owner thread.
@@ -158,20 +196,19 @@ class AudioService:
         self._started_event.set()  # Unblock AudioService.start()
 
         polling = self._device_poll_s > 0 and hasattr(engine, "refresh_output_device")
-        next_poll = time.monotonic() + self._device_poll_s
+        self._next_poll = time.monotonic() + self._device_poll_s
 
         while True:
             # Without polling, block until a command arrives. With polling,
             # wake up at least every device_poll_s to check the default device
             # (also checked between commands, so a busy queue cannot delay it).
-            timeout = max(0.0, next_poll - time.monotonic()) if polling else None
+            timeout = max(0.0, self._next_poll - time.monotonic()) if polling else None
             try:
                 cmd = self._cmd_queue.get(timeout=timeout)
             except queue.Empty:
                 cmd = None
-            if polling and time.monotonic() >= next_poll:
-                self._poll_output_device(engine)
-                next_poll = time.monotonic() + self._device_poll_s
+            if polling:
+                self._maybe_poll_device(engine)
             if cmd is None:
                 continue
             if cmd is _STOP_SENTINEL:
@@ -181,20 +218,15 @@ class AudioService:
             try:
                 if action == "write":
                     _, data, input_rate, on_written = cmd
-                    if _RUST_AUDIO_AVAILABLE:
-                        written = engine.write_numpy(data, input_rate)
-                    else:
-                        written = engine.write_resampled(data.tolist(), input_rate)
+                    written = self._write_paced(engine, data, input_rate, on_written, polling)
                     logger.debug(
                         "AudioService: wrote %d samples (input %d Hz → device rate).",
-                        written if isinstance(written, int) else 0,
+                        written,
                         input_rate,
                     )
-                    if on_written is not None:
-                        # Timing hook: runs right after the Rust push returns.
-                        on_written(written if isinstance(written, int) else 0)
                 elif action == "clear":
                     engine.clear_buffer()
+                    self._clear_requested.clear()
                 elif action == "call":
                     # Runs after every command queued before it (FIFO), with
                     # access to the engine, which must stay on this thread.
@@ -206,6 +238,76 @@ class AudioService:
             engine.stop()
         except Exception as exc:
             logger.error("AudioService: engine.stop() failed: %s", exc)
+
+    def _write_paced(
+        self,
+        engine: Any,
+        data: np.ndarray,
+        input_rate: int,
+        on_written: Callable[[int], None] | None,
+        polling: bool,
+    ) -> int:
+        """Write one TTS chunk without overflowing the ring buffer (audio thread only).
+
+        Returns the number of device-rate samples written. on_written runs once,
+        after the first piece is in the ring buffer (time-to-first-audio mark).
+        """
+        paced = hasattr(engine, "free_frames")  # old builds / mock: write at once
+        pieces = (
+            [data[i:i + _WRITE_PIECE_SAMPLES] for i in range(0, data.size, _WRITE_PIECE_SAMPLES)]
+            if paced else [data]
+        )
+        written = 0
+        for index, piece in enumerate(pieces):
+            if self._clear_requested.is_set():
+                break  # queued before an interrupt: stale, drop it
+            if paced:
+                needed = math.ceil(piece.size * self._device_sample_rate / input_rate)
+                if not self._wait_for_space(engine, needed + _WRITE_MARGIN_FRAMES, polling):
+                    break
+            if _RUST_AUDIO_AVAILABLE:
+                n = engine.write_numpy(piece, input_rate)
+            else:
+                n = engine.write_resampled(piece.tolist(), input_rate)
+            written += n if isinstance(n, int) else 0
+            if index == 0 and on_written is not None:
+                # Timing hook: runs right after the first Rust push returns.
+                on_written(written)
+        return written
+
+    def _wait_for_space(self, engine: Any, needed: int, polling: bool) -> bool:
+        """Block until the ring buffer has `needed` free samples.
+
+        Returns False if the write should be dropped (clear_buffer() or stop()
+        was called meanwhile). Keeps following the output device while waiting;
+        a device switch empties the buffer, which ends the wait.
+        """
+        last_free = -1
+        changed_at = time.monotonic()
+        while True:
+            if self._clear_requested.is_set() or self._stop_requested.is_set():
+                return False
+            free = engine.free_frames()
+            if free >= needed:
+                return True
+            now = time.monotonic()
+            if free != last_free:
+                last_free, changed_at = free, now
+            elif now - changed_at > _STALL_TIMEOUT_S:
+                logger.warning(
+                    "AudioService: output buffer not draining for %.0f s — writing anyway.",
+                    _STALL_TIMEOUT_S,
+                )
+                return True
+            if polling:
+                self._maybe_poll_device(engine)
+            time.sleep(_SPACE_POLL_S)
+
+    def _maybe_poll_device(self, engine: Any) -> None:
+        """Check the default output device if a poll is due (audio thread only)."""
+        if time.monotonic() >= self._next_poll:
+            self._poll_output_device(engine)
+            self._next_poll = time.monotonic() + self._device_poll_s
 
     def _poll_output_device(self, engine: Any) -> None:
         """Ask the engine to follow the default output device (audio thread only)."""
@@ -257,6 +359,7 @@ class AudioService:
     def stop(self) -> None:
         """Signal the audio thread to close the stream and exit."""
         self._running = False
+        self._stop_requested.set()
         self._cmd_queue.put(_STOP_SENTINEL)
         self._audio_thread.join(timeout=5.0)
         logger.info("AudioService stopped.")
@@ -273,6 +376,11 @@ class AudioService:
         """
         if not self._running:
             return
+        # Signal first: writes already queued (or waiting for space) see it and
+        # are dropped instead of playing after the interrupt.
+        self._clear_requested.set()
+        with self._playback_lock:
+            self._audio_until = 0.0
         self._cmd_queue.put(("clear",))
 
     def write_audio_chunk(
@@ -301,8 +409,22 @@ class AudioService:
         if data.dtype != np.float32:
             data = data.astype(np.float32)
 
+        with self._playback_lock:
+            now = time.monotonic()
+            self._audio_until = max(self._audio_until, now) + data.size / input_rate
+
         # Copy the array before enqueuing — the caller's buffer may be reused.
         self._cmd_queue.put(("write", data.copy(), input_rate, on_written))
+
+    @property
+    def is_playing(self) -> bool:
+        """True while audio handed to write_audio_chunk is probably still playing.
+
+        An estimate (queued duration, from the moment of each write call), good
+        enough to decide whether user speech is a barge-in.
+        """
+        with self._playback_lock:
+            return time.monotonic() < self._audio_until
 
     def run_on_audio_thread(self, fn: Callable[[Any], None]) -> None:
         """Run fn(engine) on the audio thread, after all commands queued so far.

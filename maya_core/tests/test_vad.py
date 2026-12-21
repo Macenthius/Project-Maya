@@ -76,6 +76,17 @@ class TestVADEngineInit:
         vad, _ = mocked_vad
         assert vad.threshold == 0.5
 
+    def test_silence_duration_defaults_to_silero_default(self, mocked_vad):
+        vad, _ = mocked_vad
+        assert vad.VADIterator.call_args.kwargs["min_silence_duration_ms"] == 100
+
+    def test_silence_duration_passed_to_iterator(self, mocked_vad):
+        vad, _ = mocked_vad
+        other = type(vad)(threshold=0.4, min_silence_duration_ms=700)
+        kwargs = other.VADIterator.call_args.kwargs
+        assert kwargs["min_silence_duration_ms"] == 700
+        assert kwargs["threshold"] == 0.4
+
 
 class TestVADProcessChunk:
     def test_empty_chunk_returns_none(self, mocked_vad):
