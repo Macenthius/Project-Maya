@@ -47,6 +47,7 @@ from dataclasses import dataclass
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Callable
 
 import numpy as np
 import uvicorn
@@ -63,6 +64,13 @@ from src.config import (
 from src.exceptions import AudioPipelineError, LLMError, MayaError, ModelNotLoadedError
 from src.model.vad import VADEngine
 from src.services.audio_service import _RUST_AUDIO_AVAILABLE, AudioService
+from src.services.echo_service import (
+    EchoCanceller,
+    PlaybackReference,
+    SpokenLog,
+    create_echo_canceller,
+    echo_overlap,
+)
 from src.services.llm_service import LLMService
 from src.services.stt_service import STTService
 from src.services.tts_service import TTSService
@@ -105,6 +113,14 @@ tts_service: TTSService
 # Smart Turn end-of-turn model; None = off (VAD silence alone ends turns).
 # Stays None in tests unless a test sets it.
 turn_detector: TurnDetector | None = None
+# Echo guards (src/services/echo_service.py). One speaker, so one reference and
+# one log of Maya's speech for the whole server; written by the TTS worker via
+# AudioService / _stream_and_play, read by every session. Thread-safe.
+playback_reference = PlaybackReference()
+spoken_log = SpokenLog(settings.echo.text_window_s)
+# Makes each session's echo canceller; returns None when echo cancellation is
+# off. Lifespan installs the real factory; tests keep this no-op or swap a mock.
+echo_canceller_factory: Callable[[], EchoCanceller | None] = lambda: None
 
 # Latency logging (src/timing.py). No-op defaults so tests and imports never
 # touch NVML or the log file; lifespan swaps in the real ones.
@@ -181,7 +197,7 @@ _active_connections: dict[str, int] = {}
 async def lifespan(app: FastAPI):
     """Application lifespan: initialise and teardown all services."""
     global audio_service, vad_engine_factory, stt_service, llm_service, tts_service
-    global vram_reader, turn_log, _timing_settle_s, turn_detector
+    global vram_reader, turn_log, _timing_settle_s, turn_detector, echo_canceller_factory
 
     logger.info("=" * 60)
     logger.info("Initialising Maya Core (STT + LLM + TTS pipeline)...")
@@ -269,6 +285,18 @@ async def lifespan(app: FastAPI):
             logger.error("Smart Turn failed to load (%s) — end-of-turn detection off.", exc)
             turn_detector = None
 
+    # Echo cancellation: probe once so a missing package is reported at startup.
+    probe = create_echo_canceller(settings.echo.enabled, playback_reference)
+    if probe is not None:
+        probe.close()
+        audio_service.playback_reference = playback_reference
+        echo_canceller_factory = lambda: create_echo_canceller(True, playback_reference)  # noqa: E731
+        logger.info("Echo cancellation on (WebRTC AEC3); barge-in needs %d ms of speech.",
+                    settings.echo.barge_in_min_ms)
+    else:
+        logger.info("Echo cancellation off; barge-in needs %d ms of speech.",
+                    settings.echo.barge_in_min_ms)
+
     logger.info(
         "STT unload mode: %s (MAYA_STT_UNLOAD_EACH_TURN=%s, device=%s).",
         "unload after every turn" if _stt_unload_each_turn else "keep loaded between turns",
@@ -331,6 +359,8 @@ def _timing_header() -> dict:
         "turn_detector": turn_detector is not None,
         "turn_threshold": settings.turn.threshold,
         "turn_max_pause_ms": settings.turn.max_pause_ms,
+        "echo_cancel": audio_service.playback_reference is not None,
+        "barge_in_min_ms": settings.echo.barge_in_min_ms,
         "nvml": vram_reader.available,
         "vram_mb_at_start": vram_reader.used_mb(),
         **vram_reader.gpu_info(),
@@ -698,6 +728,18 @@ async def _run_turn(
             await _send_json(ws, {"type": "status", "msg": "Listening..."})
             return
 
+        # Heard while Maya was speaking and made of her own recent words: her
+        # echo got past the canceller. Drop it instead of answering herself.
+        if timer.value("heard_during_playback"):
+            overlap = echo_overlap(user_text, spoken_log.recent_words())
+            timer.set("echo_overlap", round(overlap, 2))
+            if overlap >= settings.echo.text_match:
+                logger.info("Dropped a transcript of Maya's own voice (%.0f%% of words match).",
+                            overlap * 100)
+                timer.set("status", "echo")
+                await _send_json(ws, {"type": "status", "msg": "Listening..."})
+                return
+
         # Prompt-injection guard: length cap + suspicious pattern logging
         user_text = _sanitize_user_text(user_text)
 
@@ -830,6 +872,7 @@ async def _run_turn(
                             input_rate=tts_service.sample_rate,
                             on_written=on_written,
                         )
+                        spoken_log.add(sentence)
                         sentences_played += 1
 
             except LLMError as exc:
@@ -1003,10 +1046,20 @@ async def websocket_endpoint(websocket: WebSocket):
                       else round(commit.detect_ms, 1))
             timer.set("eot_wait_ms", round(commit.wait_ms))
             timer.set("eot_resumes", commit.resumes)
+        timer.set("heard_during_playback", utterance_during_playback)
         timer.set("mic_gaps", mic_gaps)
         timer.set("mic_gap_max_ms", round(mic_gap_max_s * 1000))
         _reset_mic_gaps()
         _start_turn(chunks, timer)
+
+    # Echo guards. `echo` cleans the mic stream (None = off). While Maya is
+    # playing, a VAD start is only a candidate barge-in until the speech has
+    # lasted barge_in_min_ms; shorter sounds are dropped.
+    echo: EchoCanceller | None = None
+    barge_in_chunks = max(1, round(
+        settings.echo.barge_in_min_ms / 1000 * settings.audio.input_sample_rate / _CHUNK_SAMPLES))
+    barge_pending = False
+    utterance_during_playback = False
 
     # Mic-delivery diagnostics since the last committed turn (counts and
     # durations only).
@@ -1067,6 +1120,7 @@ async def websocket_endpoint(websocket: WebSocket):
 
         if gate is not None:
             gate_task = asyncio.create_task(_poll_gate_on_timer())
+        echo = echo_canceller_factory()
 
         while True:
             # ----------------------------------------------------------
@@ -1125,6 +1179,9 @@ async def websocket_endpoint(websocket: WebSocket):
                 mic_gap_max_s = max(mic_gap_max_s, gap)
                 logger.warning("Mic audio gap: no chunk from the browser for %.2f s.", gap)
             last_chunk_t = arrived
+            if echo is not None:
+                audio_chunk = echo.process(audio_chunk, arrived)
+            # Recorded after echo cancellation: exactly what the VAD hears.
             if recorder is not None:
                 recorder.write(audio_chunk)
 
@@ -1151,15 +1208,18 @@ async def websocket_endpoint(websocket: WebSocket):
                         _commit_turn(commit.chunks, commit.end_t, commit)
 
             if speech_status and "start" in speech_status:
-                if inference_lock.locked() or audio_service.is_playing:
-                    # User is interrupting Maya — signal the running pipeline to
-                    # exit _stream_and_play early, and stop queued playback: a
-                    # long reply can be queued well past the end of generation.
-                    # We still buffer the new speech so it can be processed
-                    # once the lock is released.
+                playing = audio_service.is_playing
+                if not resumed:
+                    utterance_during_playback = playing
+                if playing:
+                    # Maya is talking: wait until this has lasted long enough
+                    # to be the user, not her own echo or a short noise.
+                    barge_pending = True
+                elif inference_lock.locked():
+                    # Maya is still thinking: stop that pipeline; the new
+                    # speech is processed once the lock is released.
                     interrupt_event.set()
-                    audio_service.clear_buffer()
-                    logger.info("VAD: user interrupted Maya — signalling pipeline stop.")
+                    logger.info("VAD: user spoke while Maya was thinking — signalling pipeline stop.")
                 logger.info("VAD: speech start detected.")
                 is_speaking = True
                 speech_buffer = resumed + [audio_chunk]
@@ -1171,6 +1231,13 @@ async def websocket_endpoint(websocket: WebSocket):
                 is_speaking = False
                 captured_buffer = speech_buffer.copy()
                 speech_buffer = []
+                if barge_pending:
+                    barge_pending = False
+                    if audio_service.is_playing:
+                        logger.info("VAD: ignored %d ms of sound while Maya was speaking "
+                                    "(echo or noise).", len(captured_buffer) * _CHUNK_SAMPLES
+                                    * 1000 // settings.audio.input_sample_rate)
+                        continue
                 if gate is not None and len(captured_buffer) >= MIN_SPEECH_BUFFER_CHUNKS:
                     # Ask Smart Turn whether this is the end of the turn or a
                     # pause; decided by gate.poll() on the following chunks.
@@ -1180,6 +1247,17 @@ async def websocket_endpoint(websocket: WebSocket):
 
             elif is_speaking:
                 speech_buffer.append(audio_chunk)
+                if barge_pending and (len(speech_buffer) >= barge_in_chunks
+                                      or not audio_service.is_playing):
+                    # Long enough to be the user (or Maya has finished): the
+                    # user is interrupting. Stop the running pipeline and the
+                    # queued playback (a long reply can be queued well past
+                    # the end of generation).
+                    barge_pending = False
+                    if audio_service.is_playing or inference_lock.locked():
+                        interrupt_event.set()
+                        audio_service.clear_buffer()
+                        logger.info("VAD: user interrupted Maya — signalling pipeline stop.")
 
                 # Anti-OOM guard: 500 × 512 samples @ 16kHz = ~16 seconds
                 if len(speech_buffer) > MAX_SPEECH_BUFFER_CHUNKS:
@@ -1215,6 +1293,8 @@ async def websocket_endpoint(websocket: WebSocket):
             recorder.close()
         if gate_task is not None:
             gate_task.cancel()
+        if echo is not None:
+            echo.close()
         if gate is not None:
             gate.cancel()
         # Cancel any pending interrupt task to avoid it running after disconnect

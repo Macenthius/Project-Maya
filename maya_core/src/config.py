@@ -284,6 +284,25 @@ class TimingConfig(BaseModel):
     settle_s: float = float(os.environ.get("MAYA_TIMING_SETTLE_S", "1.0"))
 
 
+class EchoConfig(BaseModel):
+    """Keeping Maya from hearing herself on speakers (src/services/echo_service.py).
+
+    CPU only, 0 VRAM. WebRTC AEC3 needs the optional `livekit` package; without
+    it echo cancellation is off and the other two guards still apply.
+    """
+
+    # Echo cancellation on the mic stream (off: MAYA_ECHO_CANCEL=0)
+    enabled: bool = os.environ.get("MAYA_ECHO_CANCEL", "1") != "0"
+    # While Maya is speaking, speech must last this long before it stops her.
+    # Short sounds (echo leaking through, coughs, "mm-hm") are ignored.
+    barge_in_min_ms: int = int(os.environ.get("MAYA_BARGE_IN_MIN_MS", "400"))
+    # A transcript heard while Maya spoke is dropped as her own echo when at
+    # least this fraction of its words are, in order, words she just said.
+    text_match: float = float(os.environ.get("MAYA_ECHO_TEXT_MATCH", "0.6"))
+    # How far back "words she just said" reaches.
+    text_window_s: float = 30.0
+
+
 class AppConfig(BaseModel):
     """Top-level application configuration."""
 
@@ -293,6 +312,7 @@ class AppConfig(BaseModel):
     llm: LLMConfig = LLMConfig()
     tts: TTSConfig = TTSConfig()
     turn: TurnConfig = TurnConfig()
+    echo: EchoConfig = EchoConfig()
     timing: TimingConfig = TimingConfig()
     websocket_port: int = int(os.environ.get("MAYA_PORT", "8000"))
     host: str = os.environ.get("MAYA_HOST", "0.0.0.0")

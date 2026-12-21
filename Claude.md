@@ -623,6 +623,7 @@ Python: 3.10+ (.venv is 3.12; system Python may differ)
 | `maya_core/src/services/tts_service.py` | Kokoro wrapper | YES |
 | `maya_core/src/services/audio_service.py` | Rust engine Python wrapper | YES |
 | `maya_core/src/services/turn_service.py` | Smart Turn ONNX wrapper (pause vs done) | YES |
+| `maya_core/src/services/echo_service.py` | Echo reference, WebRTC AEC3, spoken-text overlap | YES |
 | `maya_core/src/turn_gate.py` | Holds a finished VAD segment until end of turn is decided | YES |
 | `maya_core/src/timing.py` | Per-turn latency/VRAM records → `logs/turns.jsonl` | YES |
 | `maya_core/src/recording.py` | Opt-in mic recording (`MAYA_RECORD_INPUT=1`) | NO |
@@ -664,6 +665,7 @@ Python: 3.10+ (.venv is 3.12; system Python may differ)
 | 2026-12-21 | System prompt carries today's date + part of day; persona rewritten for flowing conversation; style reminder sent after the latest user message | Model said it was 2023. Date/part of day only, so the prompt (llama.cpp cached prefix) changes a few times a day, not every minute. Qwen 7B ignored list/opener rules in the long prompt; a short reminder at the end fixed it (12-input check) |
 | 2026-12-21 | n_ctx 2048→4096, max_tokens 200→400, history trimmed by character budget in batches (was last 10 exchanges), repeat_penalty 1.1 | 10 exchanges felt cut short. KV 56 KB/token: +112 MB; measured peak 5.2–5.7 GB of 6.1 GB. Batch trimming keeps the cached prefix valid between trims |
 | 2026-12-21 | End-of-turn hold counts wall-clock time too and is polled on a 50 ms timer; mic chunk gaps (>0.3 s) and event-loop stalls are logged | Session cfaa0397: holds meant to last ≤2 s took 12–26 s because mic chunks arrived ~2/s and the gate only advanced per chunk. Cause (browser vs server) unknown; gap/lag logs will tell |
+| 2026-12-21 | Echo guards: WebRTC AEC3 (livekit APM, CPU) on the mic with Maya's playback as reference; barge-in needs 400 ms of speech while she plays; transcripts made of her own recent words are dropped | Session cfaa0397 on laptop speakers: Maya cut herself off 0.2–1 s into 3 replies in a row. Browser AEC cannot see audio the Rust engine plays. Offline: 29–36 dB echo reduction with unknown delay; 0.64 ms per 32 ms chunk |
 
 ---
 

@@ -89,6 +89,16 @@ Without Smart Turn (`MAYA_TURN_DETECTOR=0`, or model file missing) the values ar
 
 If you pause, Maya ends the turn anyway, and you keep talking before Maya has said anything, the two parts are merged into one turn:
 - The first part's record gets `status: "merged"`, which is left out of latency numbers.
+
+Echo guards (Maya hearing herself on speakers):
+
+| Value | Meaning |
+|---|---|
+| `heard_during_playback` | the utterance started while Maya was speaking |
+| `echo_overlap` | for those, the fraction of the transcript's words that Maya had just said |
+| `status: "echo"` | dropped as Maya's own voice (`echo_overlap` ≥ `MAYA_ECHO_TEXT_MATCH`); not a user turn |
+
+The header line has `echo_cancel` (WebRTC AEC3 on/off) and `barge_in_min_ms`. Sounds shorter than `barge_in_min_ms` while Maya is speaking are ignored and leave no record; the server log says "ignored ... while Maya was speaking".
 - The combined turn has `merged_segments: 2` (or more). Its `speech_end` is the end of the last part.
 
 ## How to record 30 warm turns

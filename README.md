@@ -20,7 +20,11 @@ flowchart LR
 - **maya_audio** (Rust, pyo3 + cpal + rubato): resamples 24 kHz speech to the device rate and plays it. It follows the Windows default output device, so switching between headphones and speakers needs no restart.
 - **maya_ui** (React 19, Vite 7, Tailwind 4): captures the microphone and shows the conversation.
 
-Only the LLM uses the GPU (about 4.5 GB). Speech recognition, end-of-turn detection and speech synthesis run on the CPU.
+Only the LLM uses the GPU (about 4.8 GB). Speech recognition, end-of-turn detection, echo cancellation and speech synthesis run on the CPU.
+
+### Not hearing herself
+
+On speakers the mic also picks up Maya's voice. The server knows exactly what it is playing, so it removes that from the mic stream with WebRTC's echo canceller (AEC3) before anything listens to it. While she is talking, you have to speak for 0.4 s before she stops, so short noises don't cut her off. If some of her own words still get through, the transcript is compared with what she just said and dropped.
 
 ### Turn taking
 
@@ -80,6 +84,8 @@ Settings come from environment variables, then a `.env` file in the repo root, t
 | `MAYA_TURN_THRESHOLD` | `0.5` | Lower it if Maya waits too long after questions; raise it if it still cuts in |
 | `MAYA_TURN_MAX_PAUSE_MS` | `2000` | Longest silence before Maya answers anyway |
 | `MAYA_VAD_SILENCE_MS` | 300 / 500 | Silence that ends speech (with / without Smart Turn) |
+| `MAYA_ECHO_CANCEL` | `1` | Removes Maya's own voice from the mic (needs the `livekit` package) |
+| `MAYA_BARGE_IN_MIN_MS` | `400` | How long you must talk over Maya before she stops |
 | `MAYA_RECORD_INPUT` | `0` | `1` saves your mic input to `logs/recordings/` for tuning |
 | `MAYA_STT_MODEL` / `MAYA_STT_DEVICE` | `small` / `cpu` | Whisper model and device |
 | `MAYA_LLM_CTX` | `4096` | LLM context: how much of the conversation Maya remembers |

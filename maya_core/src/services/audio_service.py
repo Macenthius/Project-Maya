@@ -148,6 +148,11 @@ class AudioService:
         # tells the VAD loop whether Maya is still talking. Guarded by lock.
         self._playback_lock = threading.Lock()
         self._audio_until = 0.0
+        # Same schedule on the perf_counter clock, for the echo reference.
+        self._ref_until = 0.0
+        # Optional echo-cancellation reference (echo_service.PlaybackReference):
+        # told what is queued to play and when, and when playback is cleared.
+        self.playback_reference: Any = None
 
         # The audio thread is created here but the engine is instantiated inside
         # the thread itself so the thread ID is the engine's owner thread.
@@ -381,6 +386,9 @@ class AudioService:
         self._clear_requested.set()
         with self._playback_lock:
             self._audio_until = 0.0
+            self._ref_until = 0.0
+        if self.playback_reference is not None:
+            self.playback_reference.clear_from(time.perf_counter())
         self._cmd_queue.put(("clear",))
 
     def write_audio_chunk(
@@ -409,9 +417,15 @@ class AudioService:
         if data.dtype != np.float32:
             data = data.astype(np.float32)
 
+        duration = data.size / input_rate
         with self._playback_lock:
             now = time.monotonic()
-            self._audio_until = max(self._audio_until, now) + data.size / input_rate
+            self._audio_until = max(self._audio_until, now) + duration
+            # Plays right after what is already queued, or now if nothing is.
+            ref_start = max(self._ref_until, time.perf_counter())
+            self._ref_until = ref_start + duration
+        if self.playback_reference is not None:
+            self.playback_reference.add(data, input_rate, ref_start)
 
         # Copy the array before enqueuing — the caller's buffer may be reused.
         self._cmd_queue.put(("write", data.copy(), input_rate, on_written))

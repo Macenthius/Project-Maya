@@ -17,8 +17,9 @@ Add to `.env` in the repo root (or set it in the environment), then start Maya:
 MAYA_RECORD_INPUT=1
 ```
 
-Each session's mic input, as the server receives it after the browser's echo
-cancellation and noise suppression, is saved to `logs/recordings/<session>.wav`.
+Each session's mic input is saved to `logs/recordings/<session>.wav`, after the
+browser's noise suppression and the server's echo cancellation: exactly what the
+VAD hears.
 The files stay on this machine. `logs/` is git-ignored.
 
 For a useful recording, 5 to 10 minutes in total is enough:
