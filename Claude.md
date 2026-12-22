@@ -1,25 +1,20 @@
 # Claude.md — Engineering Standards & Self-Governance Protocol
 
-> **Purpose**: This is a binding reference document. Every line of code written, every architectural
-> decision made, and every test produced must comply with the standards defined here. Deviations
-> require explicit justification documented inline. This document is NOT aspirational — it is
-> operational. Read before coding. Verify after coding.
+> **Purpose**: The engineering standards for Maya. Code, architecture decisions and tests follow
+> them; where you deviate, say why in an inline comment.
 
 ---
 
-## 0. ANTI-HALLUCINATION PROTOCOL
+## 0. BEFORE AND AFTER CODING
 
 ### 0.1 — Before Writing ANY Code
 
-- [ ] **Verify the file exists** before editing. Use `view_file` or `list_dir`. Never assume.
-- [ ] **Read the actual current content** of files you intend to modify. Stale mental models kill.
-- [ ] **Check imports exist** — if you reference a module, class, or function, confirm it exists in the codebase. Don't invent APIs.
-- [ ] **Check library APIs** — if using a third-party library, verify the function signature is real. When in doubt, search PyPI/docs/source. Do NOT guess parameter names or return types.
+- [ ] **Check third-party APIs** (livekit, faster-whisper, llama-cpp, kokoro, silero-vad) against their
+      docs or the installed source: the versions pinned in requirements.txt may differ from what you expect.
 - [ ] **Check VRAM/memory math** — always show arithmetic. "It should fit" is not engineering.
 
 ### 0.2 — While Writing Code
 
-- Never generate code that references a file, class, method, or config key that doesn't exist yet unless you are creating it in the same changeset.
 - If a function signature is uncertain, write a `# TODO: verify API` comment and resolve it before finalising.
 - If you write a path string, verify it's correct for the OS (Windows: backslash in filesystem, forward slash in URLs).
 - Do not silently swallow exceptions. Every `except` must log or re-raise with context.
@@ -38,8 +33,8 @@ Run the **POST-TASK VERIFICATION CHECKLIST** (Section 11) before declaring work 
 ```
 Target: Python 3.10+ (match .venv version)
 Formatter: N/A (manual consistency)
-Type hints: MANDATORY on all function signatures (params + return)
-Docstrings: MANDATORY on all public classes and methods (Google style)
+Type hints: required on all function signatures (params + return)
+Docstrings: required on all public classes and methods (Google style)
 Line length: 100 chars soft limit, 120 hard limit
 Imports: stdlib → third-party → local, separated by blank lines
 ```
@@ -106,7 +101,7 @@ def foo(items: list = []):
 from module import *
 
 # ❌ Hardcoded absolute paths in logic (config.py is the ONE exception)
-model_path = r"d:\Main\Project Polymath\..."
+model_path = r"C:\path\to\models\model.gguf"
 
 # ❌ Global mutable state without explicit documentation
 some_list = []  # Modified by who? When? Why?
@@ -130,7 +125,7 @@ if len(speech_buffer) > MAX_SPEECH_DURATION_CHUNKS:
 Target: Stable toolchain (latest)
 Formatter: rustfmt (default settings)
 Linter: clippy (deny warnings in CI)
-Unsafe: FORBIDDEN unless hardware abstraction requires it (document why)
+Unsafe: not allowed unless hardware abstraction requires it (document why)
 ```
 
 #### Mandatory Patterns
@@ -274,12 +269,12 @@ model = WhisperModel("small")  # Runs when module is imported!
 def load_llm(self):
     """Load Qwen 2.5 7B Q4_K_M.
     
-    VRAM: ~4.5 GB (all layers GPU, n_ctx=4096)
-    Assumes STT model has been unloaded first.
+    VRAM: measured peak 5.2–5.7 GB of 6.1 GB (all layers GPU, n_ctx=4096)
     """
 ```
 
-**Sequential loading protocol**:
+**Sequential loading protocol** (applies when two models share the GPU, e.g. STT with
+`MAYA_STT_DEVICE=cuda`; the default CPU STT needs no unload — see the 2026-12-19 decision):
 1. Before loading model B, unload model A
 2. Call `torch.cuda.empty_cache()` and `gc.collect()` after unloading
 3. Verify with `torch.cuda.memory_allocated()` that VRAM is actually freed
@@ -287,7 +282,7 @@ def load_llm(self):
 
 ### 3.3 — Audio Engineering
 
-**Sample Rate Chain — DOCUMENT AND ENFORCE**:
+**Sample rate chain** (keep this current when a rate changes):
 ```
 Browser AudioContext: 16,000 Hz (configured in getUserMedia)
 faster-whisper input: 16,000 Hz (native, no conversion needed)
@@ -296,7 +291,7 @@ Rust resampler:       24,000 → device_rate Hz (usually 48,000)
 cpal speaker output:  device_rate Hz (queried from hardware)
 ```
 
-**NEVER assume sample rates match. ALWAYS resample explicitly.**
+Rates differ at each boundary above, so resample explicitly wherever audio crosses one.
 
 **Audio buffer math — always show your work**:
 ```
@@ -328,32 +323,15 @@ if audio.dtype == np.int16:
 
 For LLM-based personas, the system prompt is **production code**, not a suggestion.
 
+The live prompt is `MAYA_SYSTEM_PROMPT` in `maya_core/src/services/llm_service.py`, with
+`STYLE_REMINDER` appended after the history. Whatever else changes, it keeps the TTS rules
+(spoken English, no markdown, lists or emojis), the no-diagnosis rule, and the crisis-line response.
+
 ```python
-THERAPIST_SYSTEM_PROMPT = """You are Maya, a warm and empathetic conversational companion in your mid-twenties. 
-You speak naturally, like a real person — using filler words ("I see...", "Hmm", "You know what..."), 
-asking thoughtful follow-up questions, and responding with genuine warmth.
-
-VOICE RULES (critical — your text will be spoken aloud by a TTS engine):
-- Write in spoken English, not written English. Use contractions (don't, I'm, you're).
-- Keep responses to 1-3 sentences unless the user asks for detail.
-- Never use bullet points, numbered lists, markdown, or special formatting.
-- Never use emojis, asterisks for actions, or parenthetical stage directions.
-- Use natural pauses: "..." for thoughtful pauses, "—" for interrupting yourself.
-- Sound human. Say "hmm" and "yeah" and "I mean" where natural.
-
-THERAPEUTIC APPROACH:
-- Active listening — reflect back what the user said before responding.
-- Validate emotions before offering perspective.
-- Ask open-ended questions.
-- Never diagnose, prescribe, or claim to be a licensed therapist.
-- If someone expresses crisis/self-harm, provide crisis helpline numbers immediately.
-"""
-
 # RULES FOR SYSTEM PROMPTS:
-# 1. Keep under 500 tokens (every token reduces context for conversation)
-# 2. TTS-specific rules are NON-NEGOTIABLE (no markdown → garbled speech)
-# 3. Version-control the prompt. Changes = PR + review.
-# 4. Test with 10+ diverse inputs before shipping changes.
+# 1. Keep under 600 tokens (LLM_SYSTEM_PROMPT_TOKENS in config.py; every token reduces context)
+# 2. Keep the TTS rules (markdown and lists come out as garbled speech)
+# 3. Commit prompt changes separately, with the 10+ input check.
 ```
 
 ---
@@ -605,7 +583,7 @@ Browser mic (16kHz) → WebSocket → FastAPI → VAD (Silero 6.3, 300 ms silenc
 
 ```
 GPU: NVIDIA RTX 4050, 6 GB VRAM
-Peak VRAM budget: 4.5 GB (leave 1.5 GB headroom for CUDA overhead)
+Peak VRAM: measured 5.2–5.7 GB of 6.1 GB (n_ctx=4096)
 CPU: Available for Kokoro TTS (82M params, runs on CPU)
 OS: Windows 11
 Python: 3.10+ (.venv is 3.12; system Python may differ)
@@ -640,13 +618,13 @@ Python: 3.10+ (.venv is 3.12; system Python may differ)
 | 2026-03-30 | Replace Mini-Omni2 with STT+LLM+TTS pipeline | Mini-Omni2 is robotic, no voice control, no persona |
 | 2026-03-30 | Use Kokoro-82M for TTS (not Orpheus) | Orpheus needs ~15GB VRAM; Kokoro runs on CPU with great quality |
 | 2026-03-30 | Use Qwen 2.5 7B (not 3B) | 7B maintains therapeutic persona consistency; 3B loses character |
-| 2026-03-30 | Sequential GPU loading (STT ↔ LLM) | Avoids VRAM contention; both get full GPU when active |
+| 2026-03-30 | ~~Sequential GPU loading (STT ↔ LLM)~~ Superseded: STT defaults to CPU (see 2026-12-19) | Avoids VRAM contention; both get full GPU when active |
 | 2026-03-30 | Resampling in Rust (rubato), not Python | Lower latency, runs in audio thread, zero Python GIL contention |
 | 2026-03-30 | Keep TailwindCSS 4 for UI | User preference; UI work deferred |
 | 2026-04-04 | Move conversation history out of LLMService into per-WS-session state | LLMService was a shared singleton — two clients would clobber each other's history |
 | 2026-04-04 | Interrupt via threading.Event + asyncio.Task cancellation | Sets interrupt_event → _stream_and_play exits after current sentence; stale queued tasks cancelled so only last utterance wins |
 | 2026-04-04 | MIN_TTS_CHARS=20 in generate_stream | Prevents single-word TTS calls (e.g. "Hmm.") that produce audible gaps; fragments merged until ≥20 chars |
-| 2026-04-04 | LLM pre-warm not implemented — VRAM constraint | STT(500MB)+LLM(4.83GB) leaves only ~670MB headroom at startup; unsafe to pre-load both. LLM stays warm on turns 2+ naturally |
+| 2026-04-04 | ~~LLM pre-warm not implemented — VRAM constraint~~ Superseded: rationale assumed STT on the GPU; STT defaults to CPU (see 2026-12-19) | STT(500MB)+LLM(4.83GB) leaves only ~670MB headroom at startup; unsafe to pre-load both. LLM stays warm on turns 2+ naturally |
 | 2026-04-04 | Interrupt visual: local orb snap before backend confirms | volume>0.18 while Speaking → orbState='listening' immediately; no WS round-trip needed for visual feedback |
 | 2026-04-04 | Word reveal: staggered CSS animation-delay per word span | Pure CSS, no timers; existing messages don't re-animate because React keys on stable message id (not array index) |
 | 2026-04-04 | End-of-response chime: new AudioContext per chime, closed after playback | Avoids managing suspended context state; 528Hz sine, 0.65s decay, amplitude 0.06 (unobtrusive) |
@@ -672,7 +650,7 @@ Python: 3.10+ (.venv is 3.12; system Python may differ)
 
 ## 11. POST-TASK VERIFICATION CHECKLIST
 
-**Run this EVERY TIME before declaring a task complete.**
+**Run this before declaring a task complete.**
 
 ### 11.1 — Code Correctness
 
@@ -700,21 +678,10 @@ Python: 3.10+ (.venv is 3.12; system Python may differ)
 - [ ] Error cases send WS error/status frames to the frontend
 - [ ] VRAM budget is documented for any model loading operation
 
-### 11.4 — Self-Audit Questions
-
-Ask yourself:
-1. "If I close this conversation and reopen it, will the code make sense?" → If no, add comments.
-2. "If this function receives unexpected input, will it crash or degrade?" → If crash, add guards.
-3. "Did I verify that function/API actually exists, or did I assume?" → If assumed, verify NOW.
-4. "Is there a simpler way to do this?" → If yes, refactor.
-5. "Did I introduce any state that isn't cleaned up?" → If yes, add cleanup.
-
-### 11.5 — Context Continuity
+### 11.4 — Context Continuity
 
 After completing a task, update:
 - [ ] `Claude.md` Section 10.4 (Active Decisions Log) if any decisions were made
-- [ ] `task.md` artifact with completed items marked `[x]`
-- [ ] Implementation plan if scope changed
 
 ---
 
@@ -731,5 +698,4 @@ After completing a task, update:
 
 ---
 
-*Last updated: 2026-12-21*
-*Maintained by: Claude (Antigravity) in collaboration with the project owner.*
+*Last updated: 2026-12-22*
