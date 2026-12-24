@@ -23,6 +23,7 @@ def _build_mock_faster_whisper():
     # Mock segment namedtuple-like object
     mock_segment = MagicMock()
     mock_segment.text = "Hello, this is a test."
+    mock_segment.no_speech_prob = 0.02  # clear speech
 
     # Mock transcribe info
     mock_info = MagicMock()
@@ -122,6 +123,7 @@ class TestSTTServiceTranscribe:
         seg1, seg2 = MagicMock(), MagicMock()
         seg1.text = "  Hello  "
         seg2.text = "  world.  "
+        seg1.no_speech_prob = seg2.no_speech_prob = 0.02
         info = MagicMock()
         info.language = "en"
         info.language_probability = 0.99
@@ -130,6 +132,53 @@ class TestSTTServiceTranscribe:
 
         result = stt.transcribe(valid_audio)
         assert result == "Hello world."
+
+
+def _segments(stt: STTService, *pairs: tuple[str, float]) -> None:
+    """Make the mocked model return one segment per (text, no_speech_prob)."""
+    segs = []
+    for text, no_speech in pairs:
+        seg = MagicMock()
+        seg.text = text
+        seg.no_speech_prob = no_speech
+        segs.append(seg)
+    info = MagicMock()
+    info.language = "en"
+    info.language_probability = 0.99
+    stt._model = MagicMock()
+    stt._model.transcribe.return_value = (segs, info)
+
+
+class TestSTTNoSpeechFilter:
+    """Whisper invents "Thank you." on noise and faint echo; those segments carry
+    a raised no_speech_prob (0.56–0.91 offline, 0.28–0.30 in the real room;
+    the user's speech 0.00–0.05) and are dropped above 0.2."""
+
+    def test_hallucination_on_noise_is_dropped(self, stt, valid_audio):
+        _segments(stt, ("Thank you.", 0.90))
+        assert stt.transcribe(valid_audio) == ""
+
+    def test_real_thank_you_is_kept(self, stt, valid_audio):
+        _segments(stt, ("Thank you.", 0.04))
+        assert stt.transcribe(valid_audio) == "Thank you."
+
+    def test_only_the_noise_segment_is_dropped(self, stt, valid_audio):
+        _segments(stt, ("Wait, stop.", 0.04), ("I'll see you guys next time.", 0.75))
+        assert stt.transcribe(valid_audio) == "Wait, stop."
+
+    def test_threshold_is_configurable(self, valid_audio):
+        lenient = STTService(device="cpu", compute_type="int8", no_speech_max=0.95)
+        _segments(lenient, ("Thank you.", 0.90))
+        assert lenient.transcribe(valid_audio) == "Thank you."
+
+    def test_score_at_threshold_is_kept(self, stt, valid_audio):
+        _segments(stt, ("Yeah.", 0.2))
+        assert stt.transcribe(valid_audio) == "Yeah."
+
+    def test_room_echo_thank_you_is_dropped(self, stt, valid_audio):
+        """Session cf15979c: an invented "Thank you." scored 0.30 in the real room."""
+        _segments(stt, ("Thank you.", 0.30))
+        assert stt.transcribe(valid_audio) == ""
 
 
 class TestSTTServiceErrorHandling:

@@ -26,6 +26,7 @@ from src.services.echo_service import (
     _MicClock,
     create_echo_canceller,
     echo_overlap,
+    is_whisper_stock_phrase,
 )
 from src.timing import TurnLog
 from tests.conftest import pcm_bytes
@@ -212,6 +213,18 @@ def _records(path: Path, timeout_s: float = 3.0) -> list[dict]:
     return []
 
 
+class TestWhisperStockPhrase:
+    @pytest.mark.parametrize("text", ["Thank you.", "thank you", "Thanks!", "Bye-bye.",
+                                      "Thanks for watching!", " you "])
+    def test_stock_phrases_match(self, text):
+        assert is_whisper_stock_phrase(text)
+
+    @pytest.mark.parametrize("text", ["Thank you, that helps a lot.", "Stop.", "Wait, stop.",
+                                      "Yeah.", "", "you know what I mean"])
+    def test_real_replies_do_not_match(self, text):
+        assert not is_whisper_stock_phrase(text)
+
+
 class TestWebSocketEchoGuards:
     @pytest.fixture()
     def playing(self, monkeypatch):
@@ -252,6 +265,7 @@ class TestWebSocketEchoGuards:
         ("wait, stop for a second", True),   # the user
         ("", False),                          # echo too garbled for words
         ("it feels like everything", False),  # Maya's own words
+        ("Thank you.", False),                # Whisper inventing words from echo
     ])
     def test_sustained_sound_stops_maya_only_for_the_users_words(
         self, test_app, mock_stt_service, monkeypatch, caplog, playing, heard, stops
@@ -349,6 +363,36 @@ class TestWebSocketEchoGuards:
         (rec,) = _records(log_path)
         assert rec["values"]["status"] == "echo"
         assert rec["values"]["heard_during_playback"] is True
+
+    def test_stock_phrase_heard_during_playback_is_dropped(
+        self, test_app, mock_stt_service, mock_llm_service, monkeypatch, tmp_path, playing
+    ):
+        """Session cf15979c: an invented "Thank you." over her reply was answered."""
+        import src.main as main_module  # noqa: PLC0415
+
+        client, mock_vad = test_app
+        log_path = tmp_path / "turns.jsonl"
+        monkeypatch.setattr(main_module, "turn_log", TurnLog(log_path))
+        monkeypatch.setattr(main_module, "spoken_log", SpokenLog())
+        mock_stt_service.transcribe.side_effect = lambda *_a: "Thank you."
+        n = main_module.settings.echo.barge_in_min_ms * 16 // 512 + 2
+        events = [{"start": 0.0}] + [None] * n + [{"end": 1.0}]
+        playing[0] = True
+        self._send(client, mock_vad, events, n_chunks=n + 4,
+                   on_chunk=lambda i: playing.__setitem__(0, i < n))
+        mock_llm_service.generate_stream.assert_not_called()
+        (rec,) = _records(log_path)
+        assert rec["values"]["status"] == "stock_phrase"
+
+    def test_thank_you_after_maya_finishes_is_answered(
+        self, test_app, mock_stt_service, mock_llm_service, playing
+    ):
+        client, mock_vad = test_app
+        mock_stt_service.transcribe.side_effect = lambda *_a: "Thank you."
+        mock_llm_service.generate_stream.side_effect = lambda *a, **k: iter(["You're welcome."])
+        playing[0] = False
+        self._send(client, mock_vad, [{"start": 0.0}, None, None, {"end": 0.5}], n_chunks=8)
+        mock_llm_service.generate_stream.assert_called_once()
 
     def test_real_reply_heard_during_playback_is_kept(
         self, test_app, mock_stt_service, mock_llm_service, monkeypatch, tmp_path, playing

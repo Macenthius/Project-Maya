@@ -59,6 +59,7 @@ def _inject_mock_faster_whisper() -> None:
     if "faster_whisper" not in sys.modules:
         seg = MagicMock()
         seg.text = "mock transcription"
+        seg.no_speech_prob = 0.02  # clear speech (STTService drops > 0.2)
         info = MagicMock()
         info.language = "en"
         info.language_probability = 0.99

@@ -1,6 +1,6 @@
 # Project Maya
 
-Maya is a local, real-time voice assistant: you talk, it listens, thinks and talks back. All of it runs on one consumer laptop (built and tested on an NVIDIA RTX 4050 with 6 GB of VRAM), with no cloud calls.
+Maya is a local voice assistant: you talk, it listens, thinks and talks back. All of it runs on one consumer laptop (built and tested on an NVIDIA RTX 4050 with 6 GB of VRAM), with no cloud calls.
 
 ## How it works
 
@@ -24,13 +24,27 @@ Only the LLM uses the GPU (about 4.8 GB). Speech recognition, end-of-turn detect
 
 ### Not hearing herself
 
-On speakers the mic also picks up Maya's voice. The server knows exactly what it is playing, so it removes that from the mic stream with WebRTC's echo canceller (AEC3) before anything listens to it. While she is talking, a sound only stops her once it has lasted 0.4 s and Whisper has heard real words in it that are not her own; that check takes about 2 s on the CPU. Echo that gets past the canceller (no words, or her own words) never cuts her off. Hanging up stops her immediately.
+On speakers the mic also picks up Maya's voice. The server knows exactly what it is playing, so it removes that from the mic stream with WebRTC's echo canceller (AEC3) before anything listens to it. While she is talking, a sound only stops her once it has lasted 0.4 s and Whisper has heard real words in it that are not her own; that check takes about 2 s on the CPU. Echo that gets past the canceller (no words, her own words, or a phrase Whisper invents from noise such as "Thank you.") never cuts her off. Hanging up stops her immediately.
 
 ### Turn taking
 
 Silero VAD marks speech. After 300 ms of silence, Smart Turn looks at the end of what you said and decides whether you have finished or are only pausing. If you are pausing, Maya waits, and when you go on it becomes the same message. After 2 s of silence Maya answers anyway. If the Smart Turn model is missing, Maya falls back to ending a turn after 500 ms of silence.
 
 The VAD threshold depends on your microphone and room. [docs/VAD_TUNING.md](docs/VAD_TUNING.md) explains how to record a session and tune it with `maya_core/scripts/vad_harness.py`.
+
+## Response time
+
+Measured with `maya_core/scripts/summarize_turns.py` over 81 logged turns (6 server runs, 19–24 Dec 2026) on an RTX 4050 Laptop GPU: speech-to-text on the CPU, Qwen2.5-7B Q4_K_M fully on the GPU. Time to first audio runs from when you stop talking to when you hear Maya.
+
+| Stage | Warm p50 | Warm p90 |
+|---|---|---|
+| Speech-to-text | 1,589 ms | 2,648 ms |
+| LLM first token | 341 ms | 558 ms |
+| LLM first sentence | 724 ms | 1,007 ms |
+| TTS first sentence | 812 ms | 1,778 ms |
+| **Time to first audio** | **3,799 ms** | **5,898 ms** |
+
+Warm = the LLM is already loaded (76 turns). The first turn after a start also loads the LLM (p50 4.6 s), so its time to first audio is 9.5 s at p50 and 11.6 s at p90 (5 turns). Peak GPU memory was 5,566 MiB of 6 GiB, including other programs on the GPU.
 
 ## Prerequisites
 
@@ -89,6 +103,7 @@ Settings come from environment variables, then a `.env` file in the repo root, t
 | `MAYA_BARGE_IN_VERIFY` | `1` | Stop only for real words that are not hers (`0`: duration alone, faster but echo can cut her off) |
 | `MAYA_RECORD_INPUT` | `0` | `1` saves your mic input to `logs/recordings/` for tuning |
 | `MAYA_STT_MODEL` / `MAYA_STT_DEVICE` | `small` / `cpu` | Whisper model and device |
+| `MAYA_STT_NO_SPEECH_MAX` | `0.2` | Drop words Whisper rates as probably not speech (stops invented "Thank you."); raise it if real short replies go missing |
 | `MAYA_LLM_CTX` | `4096` | LLM context: how much of the conversation Maya remembers |
 | `MAYA_LLM_MAX_TOKENS` | `400` | Longest reply (casual replies stay short; this only stops long answers being cut off) |
 | `MAYA_TTS_SPEED` | `0.95` | Speaking rate |

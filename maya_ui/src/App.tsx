@@ -333,7 +333,9 @@ function App() {
   // Render
   // ---------------------------------------------------------------------------
   return (
-    <div className="fixed inset-0 flex flex-col items-center justify-center bg-background overflow-hidden px-6">
+    // Three rows: spacer | orb + controls | transcript. The transcript has its own
+    // row, so a long reply can no longer grow up over the mute and end-call buttons.
+    <div className="fixed inset-0 grid grid-rows-[minmax(0,1fr)_auto_minmax(0,1fr)] justify-items-center bg-background overflow-hidden px-6">
 
       {/* ---- Pre-call greeting ---- */}
       {!isActive && !micError && (
@@ -342,7 +344,11 @@ function App() {
         </div>
       )}
 
-      {/* ---- Orb area ---- */}
+      {/* Row 1: spacer that keeps the orb centred */}
+      <div aria-hidden="true" />
+
+      {/* ---- Row 2: orb area and call controls ---- */}
+      <div className="flex flex-col items-center">
       <div className="flex flex-col items-center gap-5 flex-shrink-0">
 
         {/* Orb */}
@@ -442,11 +448,12 @@ function App() {
           </button>
         </div>
       )}
+      </div>
 
-      {/* ---- Transcript — fixed frame, no scrolling ---- */}
-      {/* Shows at most 2 most-recent messages. Previous ones fade out automatically
-          because they leave the visible slice. Layout is fixed height so the page
-          never grows and the user never needs to scroll. */}
+      {/* ---- Row 3: transcript — fixed frame, no scrolling ---- */}
+      {/* Shows at most 2 most-recent messages, latest at the bottom. If they don't
+          fit the row, the top is clipped under a fade, so the latest stays readable. */}
+      {!(isActive && messages.length > 0) && <div aria-hidden="true" />}
       {isActive && messages.length > 0 && (() => {
         const visible = messages.slice(-2)
         const isLatest = (id: number) => id === visible[visible.length - 1].id

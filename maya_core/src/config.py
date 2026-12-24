@@ -185,6 +185,9 @@ class STTConfig(BaseModel):
     # beam_size=1 maximises speed; accuracy loss is negligible for conversation
     beam_size: int = 1
     language: str = "en"
+    # Drop Whisper segments rated probably-not-speech above this (see
+    # stt_service.DEFAULT_NO_SPEECH_MAX for the measurements behind 0.2).
+    no_speech_max: float = float(os.environ.get("MAYA_STT_NO_SPEECH_MAX", "0.2"))
     # Unload STT after every transcription? auto = only when it may be on the
     # GPU (device != cpu), to keep VRAM free for the LLM. On CPU, unloading
     # just forces a model reload next turn. always/never force either way

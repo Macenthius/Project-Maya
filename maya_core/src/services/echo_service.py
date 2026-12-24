@@ -291,6 +291,36 @@ class SpokenLog:
         return _WORD_RE.findall(" ".join(texts).lower())
 
 
+# Whole transcripts Whisper invents on noise and faint echo. Session cf15979c:
+# a "Thank you." heard while Maya spoke scored no_speech_prob 0.30 in the real
+# room, so the score filter alone let it cut her off. Only applied to sounds
+# heard while she is speaking: thanking her mid-sentence is not an interruption,
+# and a "Thank you." after she finishes is still answered.
+WHISPER_STOCK_PHRASES = frozenset({
+    "thank you",
+    "thank you very much",
+    "thank you so much",
+    "thanks",
+    "thanks for watching",
+    "thank you for watching",
+    "you",
+    "bye",
+    "bye bye",
+})
+
+
+def is_whisper_stock_phrase(transcript: str) -> bool:
+    """True if the whole transcript is one of Whisper's stock invented phrases.
+
+    Args:
+        transcript: Text from STT.
+
+    Returns:
+        True when, ignoring case and punctuation, it matches a stock phrase.
+    """
+    return " ".join(_WORD_RE.findall(transcript.lower())) in WHISPER_STOCK_PHRASES
+
+
 def echo_overlap(transcript: str, spoken_words: list[str]) -> float:
     """Fraction of the transcript's words found, in order, in what Maya said.
 

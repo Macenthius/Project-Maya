@@ -70,6 +70,7 @@ from src.services.echo_service import (
     SpokenLog,
     create_echo_canceller,
     echo_overlap,
+    is_whisper_stock_phrase,
 )
 from src.services.llm_service import LLMService
 from src.services.stt_service import STTService
@@ -233,6 +234,7 @@ async def lifespan(app: FastAPI):
         device=settings.stt.device,
         beam_size=settings.stt.beam_size,
         language=settings.stt.language,
+        no_speech_max=settings.stt.no_speech_max,
     )
 
     # LLMService is now stateless w.r.t. conversation history.
@@ -744,6 +746,13 @@ async def _run_turn(
                 timer.set("status", "echo")
                 await _send_json(ws, {"type": "status", "msg": "Listening..."})
                 return
+            # A whole "Thank you." heard over her reply is Whisper inventing words
+            # from noise or echo (see echo_service.WHISPER_STOCK_PHRASES).
+            if is_whisper_stock_phrase(user_text):
+                logger.info("Dropped a phrase Whisper invents on noise, heard while Maya spoke.")
+                timer.set("status", "stock_phrase")
+                await _send_json(ws, {"type": "status", "msg": "Listening..."})
+                return
 
         # Prompt-injection guard: length cap + suspicious pattern logging
         user_text = _sanitize_user_text(user_text)
@@ -1130,7 +1139,8 @@ async def websocket_endpoint(websocket: WebSocket):
                 logger.warning("Barge-in check failed — treating the sound as noise.", exc_info=True)
                 text = ""
             overlap = echo_overlap(text, spoken_log.recent_words())
-            if text.strip() and overlap < settings.echo.text_match:
+            stock = is_whisper_stock_phrase(text)
+            if text.strip() and overlap < settings.echo.text_match and not stock:
                 barge_pending = False
                 _interrupt_maya(f"verified, {len(text.split())} word(s)")
                 if barge_deferred is not None:
@@ -1138,8 +1148,14 @@ async def websocket_endpoint(websocket: WebSocket):
                     _end_utterance(*deferred)
                 return
             barge_rejects += 1
+            if not text.strip():
+                reason = "no words"
+            elif stock:
+                reason = "a phrase Whisper invents on noise"
+            else:
+                reason = f"{overlap:.0%} her own words"
             logger.info("VAD: sound during Maya's reply was not the user (%s) — she keeps talking.",
-                        "no words" if not text.strip() else f"{overlap:.0%} her own words")
+                        reason)
             if barge_deferred is not None:
                 barge_deferred, barge_pending = None, False
             return

@@ -26,6 +26,17 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 STT_INPUT_SAMPLE_RATE = 16_000  # Must match browser AudioContext rate
 
+# Segments Whisper itself rates as probably not speech are dropped. On short
+# noise and faint echo it invents text ("Thank you.", "I'll see you guys next
+# time") — session f3c796ee: 5 of 13 transcripts were "Thank you.", and 4 of 6
+# barge-ins were triggered by one. Offline probe (Whisper small, CPU int8,
+# 2026-12-24): invented text scored no_speech_prob 0.56–0.91, clear speech
+# 0.01–0.11. In the real room (session cf15979c) the user's speech scored
+# 0.00–0.05 but an invented "Thank you." only 0.28–0.30, so 0.5 was too loose.
+# 0.2 sits between the two; MAYA_STT_NO_SPEECH_MAX overrides it. Stock phrases
+# that score lower still are caught in echo_service.is_whisper_stock_phrase.
+DEFAULT_NO_SPEECH_MAX = 0.2
+
 
 class STTService:
     """Wraps faster-whisper WhisperModel for real-time speech-to-text.
@@ -43,6 +54,7 @@ class STTService:
         device: str = "cuda",
         beam_size: int = 1,
         language: str = "en",
+        no_speech_max: float = DEFAULT_NO_SPEECH_MAX,
     ) -> None:
         """Initialise STTService without loading the model.
 
@@ -52,12 +64,15 @@ class STTService:
             device: "cuda" or "cpu".
             beam_size: Beam search width. 1 = fastest, good accuracy for conversation.
             language: ISO language code. "en" skips language detection (faster).
+            no_speech_max: Drop a segment whose no_speech_prob is above this
+                (Whisper's own estimate that the audio is not speech).
         """
         self._model_size = model_size
         self._compute_type = compute_type
         self._device = device
         self._beam_size = beam_size
         self._language = language
+        self._no_speech_max = no_speech_max
         self._model = None  # Not loaded until needed
 
     # ------------------------------------------------------------------
@@ -130,7 +145,8 @@ class STTService:
             sample_rate: Audio sample rate. Must be 16,000 Hz for this service.
 
         Returns:
-            Transcribed text string. Empty string if no speech detected.
+            Transcribed text string. Empty string if no speech detected,
+            including when every segment is dropped as probably not speech.
 
         Raises:
             ModelNotLoadedError: If model is not loaded and auto-load fails.
@@ -161,12 +177,29 @@ class STTService:
                 vad_filter=False,  # Our VAD engine already handles this upstream
             )
             # segments is a lazy generator — consume it to force transcription
-            text = " ".join(seg.text.strip() for seg in segments).strip()
+            kept: list[str] = []
+            dropped = 0
+            max_no_speech = 0.0
+            for seg in segments:
+                no_speech = float(seg.no_speech_prob)
+                max_no_speech = max(max_no_speech, no_speech)
+                if no_speech > self._no_speech_max:
+                    dropped += 1
+                    continue
+                kept.append(seg.text.strip())
+            text = " ".join(kept).strip()
 
+            if dropped:
+                logger.info(
+                    "STT dropped %d segment(s) as probably not speech "
+                    "(no_speech_prob up to %.2f > %.2f).",
+                    dropped, max_no_speech, self._no_speech_max,
+                )
             logger.info(
-                "STT transcribed (lang=%s, prob=%.2f): '%s'",
+                "STT transcribed (lang=%s, prob=%.2f, no_speech max=%.2f): '%s'",
                 info.language,
                 info.language_probability,
+                max_no_speech,
                 text[:80],
             )
             return text
